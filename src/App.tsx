@@ -53,6 +53,7 @@ export default function App() {
     }
   });
   const [isLoading, setIsLoading] = useState(false);
+  const [streamingText, setStreamingText] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [sampleIndex, setSampleIndex] = useState(0);
@@ -139,13 +140,14 @@ export default function App() {
     if (!trimmed || isLoading) return;
 
     setIsLoading(true);
+    setStreamingText('');
     setErrorMsg(null);
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 30000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 60000);
 
     try {
-      const response = await fetch('/api/correct', {
+      const response = await fetch('/api/correct-stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -155,9 +157,8 @@ export default function App() {
         }),
       });
 
-      const data = await response.json().catch(() => ({}));
-
       if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
         throw new Error(
           typeof data?.error === 'string'
             ? data.error
@@ -165,25 +166,71 @@ export default function App() {
         );
       }
 
-      const result =
-        typeof data?.correctedText === 'string' ? data.correctedText.trim() : '';
+      const contentType = response.headers.get('content-type') ?? '';
+      let finalResult = '';
 
-      if (!result) {
+      if (contentType.includes('text/event-stream') && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let liveText = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const events = buffer.split(/\r?\n\r?\n/);
+          buffer = events.pop() ?? '';
+
+          for (const evt of events) {
+            const line = evt
+              .split(/\r?\n/)
+              .find((l) => l.startsWith('data: '));
+            if (!line) continue;
+            const payload = JSON.parse(line.slice(6).trim());
+            if (typeof payload.error === 'string') {
+              throw new Error(payload.error);
+            }
+            if (typeof payload.chunk === 'string') {
+              liveText += payload.chunk;
+              setStreamingText(liveText);
+            }
+            if (payload.done && typeof payload.correctedText === 'string') {
+              finalResult = payload.correctedText.trim();
+            }
+          }
+        }
+
+        if (!finalResult && liveText.trim()) {
+          finalResult = liveText.trim();
+        }
+      } else {
+        const data = await response.json().catch(() => ({}));
+        finalResult =
+          typeof data?.correctedText === 'string'
+            ? data.correctedText.trim()
+            : '';
+      }
+
+      if (!finalResult) {
         throw new Error('No corrected text was returned.');
       }
 
       setLastProcessedInput(inputText);
-      setCorrectedText(result);
+      setCorrectedText(finalResult);
+      setStreamingText('');
 
       const newEntry: CorrectionHistoryItem = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         timestamp: Date.now(),
         input: inputText,
-        output: result,
+        output: finalResult,
         presetLabel: activePresetLabel,
       };
       setHistory((prev) => [newEntry, ...prev].slice(0, MAX_HISTORY_ITEMS));
     } catch (err) {
+      setStreamingText('');
       if (err instanceof DOMException && err.name === 'AbortError') {
         setErrorMsg(
           'Request timed out while waiting for the server. Please try again.'
@@ -503,12 +550,21 @@ export default function App() {
                   </div>
                 </div>
               ) : isLoading ? (
-                <div className="space-y-3.5 pt-1" aria-busy="true">
-                  <div className="h-4 bg-[#F3F1EC] dark:bg-[#1D2129] rounded w-11/12 animate-pulse" />
-                  <div className="h-4 bg-[#F3F1EC] dark:bg-[#1D2129] rounded w-full animate-pulse" />
-                  <div className="h-4 bg-[#F3F1EC] dark:bg-[#1D2129] rounded w-4/5 animate-pulse" />
-                  <div className="h-4 bg-[#F3F1EC] dark:bg-[#1D2129] rounded w-9/12 animate-pulse" />
-                </div>
+                streamingText ? (
+                  <div
+                    aria-busy="true"
+                    className="text-[15.5px] leading-[1.75] text-[#18181B] dark:text-[#F4F4F5] whitespace-pre-wrap break-words"
+                  >
+                    {streamingText}
+                  </div>
+                ) : (
+                  <div className="space-y-3.5 pt-1" aria-busy="true">
+                    <div className="h-4 bg-[#F3F1EC] dark:bg-[#1D2129] rounded w-11/12 animate-pulse" />
+                    <div className="h-4 bg-[#F3F1EC] dark:bg-[#1D2129] rounded w-full animate-pulse" />
+                    <div className="h-4 bg-[#F3F1EC] dark:bg-[#1D2129] rounded w-4/5 animate-pulse" />
+                    <div className="h-4 bg-[#F3F1EC] dark:bg-[#1D2129] rounded w-9/12 animate-pulse" />
+                  </div>
+                )
               ) : correctedText ? (
                 viewMode === 'diff' ? (
                   <DiffViewer

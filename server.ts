@@ -57,17 +57,25 @@ function sanitizeInstructions(raw: unknown): CorrectionInstructions {
 }
 
 let cachedAi: GoogleGenAI | null = null;
+let cachedApiKey: string | null = null;
 
 function getAiClient(): GoogleGenAI | null {
-  if (cachedAi) return cachedAi;
-  const apiKey = process.env.GEMINI_API_KEY;
+  const rawKey = process.env.GEMINI_API_KEY?.trim() ?? '';
+  const apiKey = rawKey
+    .replace(/^GEMINI_API_KEY\s*=\s*/i, '')
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
+  if (cachedAi && cachedApiKey === apiKey) {
+    return cachedAi;
+  }
+  cachedApiKey = apiKey;
   cachedAi = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 15000,
+      timeout: 8000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -83,14 +91,29 @@ function getStatusCode(err: unknown): number {
     if (typeof anyErr.code === 'number') return anyErr.code;
     const msg = anyErr.message ?? '';
     if (msg.includes('403') || msg.includes('PERMISSION_DENIED')) return 403;
+    if (msg.includes('404') || msg.includes('NOT_FOUND')) return 404;
     if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) return 429;
     if (msg.includes('503') || msg.includes('UNAVAILABLE')) return 503;
     if (msg.includes('400') || msg.includes('API_KEY_INVALID')) return 400;
-    if (msg.toLowerCase().includes('timeout') || msg.toLowerCase().includes('abort')) {
+    if (
+      msg.toLowerCase().includes('timeout') ||
+      msg.toLowerCase().includes('abort') ||
+      msg.includes('DEADLINE_EXCEEDED')
+    ) {
       return 504;
     }
   }
   return 500;
+}
+
+function isAuthError(err: unknown): boolean {
+  const status = getStatusCode(err);
+  if (status === 403) return true;
+  if (status === 400) {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return msg.includes('API_KEY_INVALID') || msg.includes('API key');
+  }
+  return false;
 }
 
 function isDailyQuotaExhausted(err: unknown): boolean {
@@ -102,23 +125,69 @@ function isDailyQuotaExhausted(err: unknown): boolean {
   );
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 interface ModelAttemptConfig {
   model: string;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel?: ThinkingLevel;
 }
 
 const MODEL_CHAIN: ModelAttemptConfig[] = [
+  { model: 'gemini-3.1-flash-lite' },
   { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
-  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
 ];
+
+const modelCooldowns = new Map<string, number>();
+
+function getOrderedModels(): ModelAttemptConfig[] {
+  const now = Date.now();
+  const ready = MODEL_CHAIN.filter(
+    (m) => (modelCooldowns.get(m.model) ?? 0) <= now
+  );
+  if (ready.length > 0) return ready;
+  // If all models are in cooldown, try them in default order anyway
+  return MODEL_CHAIN;
+}
+
+function markModelCooldown(model: string, err: unknown) {
+  const status = getStatusCode(err);
+  if (status === 429 && isDailyQuotaExhausted(err)) {
+    modelCooldowns.set(model, Date.now() + 10 * 60 * 1000);
+  } else if (status === 503 || status === 504 || status === 429) {
+    modelCooldowns.set(model, Date.now() + 60 * 1000);
+  }
+}
+
+function formatGeminiError(lastError: unknown): { status: number; message: string } {
+  const status = getStatusCode(lastError);
+  const rawMsg = lastError instanceof Error ? lastError.message : '';
+  let message = 'Failed to process text correction. Please try again.';
+
+  if (isAuthError(lastError)) {
+    message =
+      'Unable to authenticate with Gemini API. Please check your API key in Settings > Secrets.';
+  } else if (status === 429) {
+    message =
+      'Daily free-tier request limit reached for your Gemini API key. You can upgrade to a paid tier or select a billing-enabled key in Settings > Secrets.';
+  } else if (status === 503) {
+    message =
+      'The Gemini model is experiencing temporary high demand. Please try again in a few moments.';
+  } else if (status === 504) {
+    message =
+      'The correction request timed out. Please try again in a moment.';
+  } else if (rawMsg) {
+    message = rawMsg;
+  }
+
+  console.error('[Gemini Error]', status, rawMsg);
+
+  return {
+    status: status >= 400 && status < 600 ? status : 500,
+    message,
+  };
+}
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: '1mb' }));
 
@@ -159,77 +228,125 @@ async function startServer() {
     });
 
     let lastError: unknown = null;
+    const candidates = getOrderedModels();
 
-    for (const candidate of MODEL_CHAIN) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const response = await ai.models.generateContent({
-            model: candidate.model,
-            contents: fullPrompt,
-            config: {
-              systemInstruction: SYSTEM_INSTRUCTION,
-              thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
-            },
-          });
+    for (const candidate of candidates) {
+      try {
+        const response = await ai.models.generateContent({
+          model: candidate.model,
+          contents: fullPrompt,
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            ...(candidate.thinkingLevel
+              ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+              : {}),
+          },
+        });
 
-          const correctedText = response.text?.trim();
-          if (!correctedText) {
-            throw new Error('Empty response returned from model.');
-          }
+        const correctedText = response.text?.trim();
+        if (!correctedText) {
+          throw new Error('Empty response returned from model.');
+        }
 
-          res.json({ correctedText });
-          return;
-        } catch (err) {
-          lastError = err;
-          const status = getStatusCode(err);
-
-          // Auth errors won't be fixed by retrying or switching models
-          if (status === 400 || status === 403) {
-            break;
-          }
-
-          // Daily quota exhausted on this model -> move immediately to fallback model
-          if (status === 429 && isDailyQuotaExhausted(err)) {
-            break;
-          }
-
-          // Transient 429/503/504 -> one short retry before moving on
-          if (attempt === 0 && (status === 429 || status === 503 || status === 500)) {
-            await sleep(500);
-            continue;
-          }
+        res.json({ correctedText });
+        return;
+      } catch (err) {
+        lastError = err;
+        if (isAuthError(err)) {
           break;
         }
-      }
-
-      const status = getStatusCode(lastError);
-      if (status === 400 || status === 403) {
-        break;
+        markModelCooldown(candidate.model, err);
       }
     }
 
-    const status = getStatusCode(lastError);
-    let message = 'Failed to process text correction. Please try again.';
+    const formatted = formatGeminiError(lastError);
+    res.status(formatted.status).json({ error: formatted.message });
+  });
 
-    if (status === 403 || status === 400) {
-      message =
-        'Unable to authenticate with Gemini API. Please check your API key in Settings > Secrets.';
-    } else if (status === 429) {
-      message =
-        'Daily free-tier request limit reached for your Gemini API key. You can upgrade to a paid tier or select a billing-enabled key in Settings > Secrets.';
-    } else if (status === 503) {
-      message =
-        'The Gemini model is experiencing temporary high demand. Please try again in a few moments.';
-    } else if (status === 504) {
-      message =
-        'The correction request timed out. Please try again with a shorter passage or retry in a moment.';
-    } else if (lastError instanceof Error && lastError.message) {
-      message = lastError.message;
+  app.post('/api/correct-stream', async (req, res) => {
+    const { text, instructions } = req.body ?? {};
+
+    if (typeof text !== 'string' || !text.trim()) {
+      res.status(400).json({ error: 'Please provide non-empty text to correct.' });
+      return;
     }
 
-    res
-      .status(status >= 400 && status < 600 ? status : 500)
-      .json({ error: message });
+    if (text.length > 50000) {
+      res
+        .status(400)
+        .json({ error: 'Input text exceeds the 50,000 character limit.' });
+      return;
+    }
+
+    const ai = getAiClient();
+    if (!ai) {
+      res.status(500).json({
+        error:
+          'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const sanitizedInstructions = sanitizeInstructions(instructions);
+    const fullPrompt = JSON.stringify({
+      task: 'master_text_correction',
+      instructions: sanitizedInstructions,
+      input: text,
+      output_format: 'corrected_text_only',
+    });
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    let lastError: unknown = null;
+    const candidates = getOrderedModels();
+
+    for (const candidate of candidates) {
+      let hasStreamed = false;
+      try {
+        const stream = await ai.models.generateContentStream({
+          model: candidate.model,
+          contents: fullPrompt,
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            ...(candidate.thinkingLevel
+              ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+              : {}),
+          },
+        });
+
+        let accumulated = '';
+        for await (const chunk of stream) {
+          const piece = chunk.text ?? '';
+          if (piece) {
+            hasStreamed = true;
+            accumulated += piece;
+            res.write(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
+          }
+        }
+
+        const finalText = accumulated.trim();
+        if (!finalText) {
+          throw new Error('Empty response returned from model.');
+        }
+
+        res.write(`data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`);
+        res.end();
+        return;
+      } catch (err) {
+        lastError = err;
+        if (hasStreamed || isAuthError(err)) {
+          break;
+        }
+        markModelCooldown(candidate.model, err);
+      }
+    }
+
+    const formatted = formatGeminiError(lastError);
+    res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+    res.end();
   });
 
   if (process.env.NODE_ENV !== 'production') {
