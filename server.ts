@@ -75,7 +75,7 @@ function getAiClient(): GoogleGenAI | null {
   cachedAi = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 8000,
+      timeout: 20000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
