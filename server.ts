@@ -75,7 +75,7 @@ function getAiClient(): GoogleGenAI | null {
   cachedAi = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 20000,
+      timeout: 12000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -151,9 +151,29 @@ function markModelCooldown(model: string, err: unknown) {
   const status = getStatusCode(err);
   if (status === 429 && isDailyQuotaExhausted(err)) {
     modelCooldowns.set(model, Date.now() + 10 * 60 * 1000);
-  } else if (status === 503 || status === 504 || status === 429) {
+  } else if (status === 503 || status === 429) {
     modelCooldowns.set(model, Date.now() + 60 * 1000);
   }
+}
+
+const FIRST_TOKEN_TIMEOUT_MS = 4500;
+
+function raceWithTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`DEADLINE_EXCEEDED: ${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 function formatGeminiError(lastError: unknown): { status: number; message: string } {
@@ -295,31 +315,70 @@ async function startServer() {
       output_format: 'corrected_text_only',
     });
 
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
     let lastError: unknown = null;
-    const candidates = getOrderedModels();
+    const ordered = getOrderedModels();
+    // Retry the primary fast model once immediately if it stalls before first token
+    const candidates: ModelAttemptConfig[] =
+      ordered.length > 0 ? [ordered[0], ...ordered] : MODEL_CHAIN;
 
     for (const candidate of candidates) {
-      let hasStreamed = false;
-      try {
-        const stream = await ai.models.generateContentStream({
-          model: candidate.model,
-          contents: fullPrompt,
-          config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
-            ...(candidate.thinkingLevel
-              ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
-              : {}),
-          },
-        });
+      if (clientClosed) {
+        res.end();
+        return;
+      }
 
+      let hasStreamed = false;
+      let iterator: AsyncIterator<{ text?: string }> | null = null;
+      try {
+        const stream = await raceWithTimeout(
+          ai.models.generateContentStream({
+            model: candidate.model,
+            contents: fullPrompt,
+            config: {
+              systemInstruction: SYSTEM_INSTRUCTION,
+              ...(candidate.thinkingLevel
+                ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                : {}),
+            },
+          }),
+          FIRST_TOKEN_TIMEOUT_MS,
+          `${candidate.model} connect`
+        );
+
+        iterator = stream[Symbol.asyncIterator]();
         let accumulated = '';
-        for await (const chunk of stream) {
-          const piece = chunk.text ?? '';
+
+        while (true) {
+          if (clientClosed) {
+            await iterator.return?.().catch(() => {});
+            res.end();
+            return;
+          }
+
+          const nextPromise = iterator.next();
+          const step = hasStreamed
+            ? await nextPromise
+            : await raceWithTimeout(
+                nextPromise,
+                FIRST_TOKEN_TIMEOUT_MS,
+                `${candidate.model} first token`
+              );
+
+          if (step.done) break;
+
+          const piece = step.value?.text ?? '';
           if (piece) {
             hasStreamed = true;
             accumulated += piece;
@@ -336,7 +395,14 @@ async function startServer() {
         res.end();
         return;
       } catch (err) {
+        if (iterator) {
+          await iterator.return?.().catch(() => {});
+        }
         lastError = err;
+        if (clientClosed) {
+          res.end();
+          return;
+        }
         if (hasStreamed || isAuthError(err)) {
           break;
         }

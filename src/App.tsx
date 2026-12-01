@@ -70,6 +70,8 @@ export default function App() {
   });
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const activeRequestIdRef = useRef(0);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -137,14 +139,27 @@ export default function App() {
 
   const handleProcessCorrection = useCallback(async () => {
     const trimmed = inputText.trim();
-    if (!trimmed || isLoading) return;
+    if (!trimmed) return;
+
+    // Abort any in-flight request so re-clicking immediately overrides a stalled call
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+
+    const requestId = ++activeRequestIdRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     setIsLoading(true);
     setStreamingText('');
     setErrorMsg(null);
 
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 60000);
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 60000);
 
     try {
       const response = await fetch('/api/correct-stream', {
@@ -178,6 +193,10 @@ export default function App() {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (requestId !== activeRequestIdRef.current) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
           buffer += decoder.decode(value, { stream: true });
 
           const events = buffer.split(/\r?\n\r?\n/);
@@ -194,7 +213,9 @@ export default function App() {
             }
             if (typeof payload.chunk === 'string') {
               liveText += payload.chunk;
-              setStreamingText(liveText);
+              if (requestId === activeRequestIdRef.current) {
+                setStreamingText(liveText);
+              }
             }
             if (payload.done && typeof payload.correctedText === 'string') {
               finalResult = payload.correctedText.trim();
@@ -213,6 +234,8 @@ export default function App() {
             : '';
       }
 
+      if (requestId !== activeRequestIdRef.current) return;
+
       if (!finalResult) {
         throw new Error('No corrected text was returned.');
       }
@@ -230,11 +253,16 @@ export default function App() {
       };
       setHistory((prev) => [newEntry, ...prev].slice(0, MAX_HISTORY_ITEMS));
     } catch (err) {
+      if (requestId !== activeRequestIdRef.current) {
+        return;
+      }
       setStreamingText('');
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setErrorMsg(
-          'Request timed out while waiting for the server. Please try again.'
-        );
+        if (timedOut) {
+          setErrorMsg(
+            'Request timed out while waiting for the server. Please try again.'
+          );
+        }
       } else {
         setErrorMsg(
           err instanceof Error
@@ -244,9 +272,14 @@ export default function App() {
       }
     } finally {
       window.clearTimeout(timeoutId);
-      setIsLoading(false);
+      if (requestId === activeRequestIdRef.current) {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        setIsLoading(false);
+      }
     }
-  }, [inputText, isLoading, instructions, activePresetLabel]);
+  }, [inputText, instructions, activePresetLabel]);
 
   const handleLoadSample = useCallback(() => {
     const sample = SAMPLE_DRAFTS[sampleIndex % SAMPLE_DRAFTS.length];
@@ -432,7 +465,12 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleProcessCorrection}
-                disabled={isLoading || !inputText.trim()}
+                disabled={!inputText.trim()}
+                title={
+                  isLoading
+                    ? 'Click to cancel the current request and run again'
+                    : undefined
+                }
                 className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#1D4ED8] dark:bg-[#2563EB] hover:bg-[#1E40AF] dark:hover:bg-[#1D4ED8] disabled:bg-[#93C5FD] dark:disabled:bg-[#1E3A8A]/60 dark:disabled:text-[#93C5FD]/60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] dark:focus-visible:ring-[#3B82F6] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#14171C]"
               >
                 {isLoading ? (
@@ -441,7 +479,7 @@ export default function App() {
                       className="w-4 h-4 animate-spin"
                       aria-hidden="true"
                     />
-                    Correcting...
+                    Correcting · Click to retry
                   </>
                 ) : (
                   <>
