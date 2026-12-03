@@ -108,7 +108,7 @@ function getAiClient(): GoogleGenAI | null {
   cachedAi = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 12000,
+      timeout: 25000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -168,34 +168,34 @@ const MODEL_CHAIN: ModelAttemptConfig[] = [
   { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
 ];
 
-const modelCooldowns = new Map<string, number>();
+const dailyQuotaCooldowns = new Map<string, number>();
+const transientCooldowns = new Map<string, number>();
 
-function getOrderedModels(): ModelAttemptConfig[] {
+function getCandidatePlan(): ModelAttemptConfig[] {
   const now = Date.now();
-  const ready = MODEL_CHAIN.filter(
-    (m) => (modelCooldowns.get(m.model) ?? 0) <= now
+  const nonDailyExhausted = MODEL_CHAIN.filter(
+    (m) => (dailyQuotaCooldowns.get(m.model) ?? 0) <= now
   );
-  const cooled = MODEL_CHAIN.filter(
-    (m) => (modelCooldowns.get(m.model) ?? 0) > now
-  );
-  // Always keep cooled models at the tail as fallback instead of dropping them completely
-  return ready.length > 0 ? [...ready, ...cooled] : MODEL_CHAIN;
+  const pool = nonDailyExhausted.length > 0 ? nonDailyExhausted : MODEL_CHAIN;
+
+  const ready = pool.filter((m) => (transientCooldowns.get(m.model) ?? 0) <= now);
+  const cooled = pool.filter((m) => (transientCooldowns.get(m.model) ?? 0) > now);
+  return [...ready, ...cooled];
 }
 
 function markModelCooldown(model: string, err: unknown) {
   const status = getStatusCode(err);
   if (status === 429 && isDailyQuotaExhausted(err)) {
-    modelCooldowns.set(model, Date.now() + 10 * 60 * 1000);
+    dailyQuotaCooldowns.set(model, Date.now() + 10 * 60 * 1000);
   } else if (status === 429) {
-    modelCooldowns.set(model, Date.now() + 20 * 1000);
-  } else if (status === 503) {
-    // Brief soft deprioritization so transient 503 doesn't lock out Flash-Lite for a full minute
-    modelCooldowns.set(model, Date.now() + 10 * 1000);
+    transientCooldowns.set(model, Date.now() + 15 * 1000);
+  } else if (status === 503 || status === 504) {
+    transientCooldowns.set(model, Date.now() + 5 * 1000);
   }
 }
 
-const HEDGE_DELAY_MS = 1600;
-const FIRST_TOKEN_TIMEOUT_MS = 6500;
+const FIRST_TOKEN_TIMEOUT_MS = 12000;
+const RETRY_DELAYS_MS = [350, 850, 1500];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -229,13 +229,13 @@ function formatGeminiError(lastError: unknown): { status: number; message: strin
       'Unable to authenticate with Gemini API. Please check your API key in Settings > Secrets.';
   } else if (status === 429) {
     message =
-      'Daily free-tier request limit reached for your Gemini API key. You can upgrade to a paid tier or select a billing-enabled key in Settings > Secrets.';
+      'Gemini API rate or daily free-tier limit reached. Wait a moment or use a billing-enabled key in Settings > Secrets.';
   } else if (status === 503) {
     message =
-      'Gemini servers are temporarily overloaded (503 high demand). Please click Process Correction again in a moment.';
+      'Gemini servers are experiencing temporary high demand (503). Please try again in a few moments.';
   } else if (status === 504) {
     message =
-      'The correction request timed out. Please try again in a moment.';
+      'The correction request timed out. Please try again.';
   } else if (rawMsg) {
     message = rawMsg;
   }
@@ -289,35 +289,42 @@ async function startServer() {
     );
 
     let lastError: unknown = null;
-    const candidates = getOrderedModels();
+    const candidates = getCandidatePlan();
 
-    for (const candidate of candidates) {
-      try {
-        const response = await ai.models.generateContent({
-          model: candidate.model,
-          contents,
-          config: {
-            systemInstruction,
-            ...(candidate.thinkingLevel
-              ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
-              : {}),
-          },
-        });
+    for (let round = 0; round < 3; round++) {
+      for (const candidate of candidates) {
+        try {
+          const response = await ai.models.generateContent({
+            model: candidate.model,
+            contents,
+            config: {
+              systemInstruction,
+              ...(candidate.thinkingLevel
+                ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                : {}),
+            },
+          });
 
-        const correctedText = response.text?.trim();
-        if (!correctedText) {
-          throw new Error('Empty response returned from model.');
+          const correctedText = response.text?.trim();
+          if (!correctedText) {
+            throw new Error('Empty response returned from model.');
+          }
+
+          res.json({ correctedText });
+          return;
+        } catch (err) {
+          lastError = err;
+          markModelCooldown(candidate.model, err);
+          if (isAuthError(err)) {
+            const formatted = formatGeminiError(lastError);
+            res.status(formatted.status).json({ error: formatted.message });
+            return;
+          }
         }
-
-        res.json({ correctedText });
-        return;
-      } catch (err) {
-        lastError = err;
-        if (isAuthError(err)) {
-          break;
-        }
-        markModelCooldown(candidate.model, err);
       }
+      const errStatus = getStatusCode(lastError);
+      if (errStatus !== 503 && errStatus !== 504) break;
+      await sleep(RETRY_DELAYS_MS[round] ?? 1000);
     }
 
     const formatted = formatGeminiError(lastError);
@@ -365,225 +372,209 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
+    res.write(': connected\n\n');
 
     type TextStreamIterator = {
       next: () => Promise<IteratorResult<{ text?: string }>>;
       return?: (value?: undefined) => Promise<unknown>;
     };
 
-    interface ReadyStream {
-      candidate: ModelAttemptConfig;
-      firstPiece: string;
-      iterator: TextStreamIterator;
-    }
-
-    const activeIterators = new Set<TextStreamIterator>();
-
-    const closeAllExcept = async (keep?: TextStreamIterator) => {
-      for (const it of Array.from(activeIterators)) {
-        if (it !== keep) {
-          activeIterators.delete(it);
-          await it.return?.(undefined).catch(() => {});
-        }
-      }
-    };
-
-    const startCandidateFirstToken = async (
-      candidate: ModelAttemptConfig,
-      timeoutMs: number
-    ): Promise<ReadyStream> => {
-      const stream = await raceWithTimeout(
-        ai.models.generateContentStream({
-          model: candidate.model,
-          contents,
-          config: {
-            systemInstruction,
-            ...(candidate.thinkingLevel
-              ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
-              : {}),
-          },
-        }),
-        timeoutMs,
-        `${candidate.model} connect`
-      );
-
-      const iterator = stream[Symbol.asyncIterator]() as TextStreamIterator;
-      activeIterators.add(iterator);
-
+    const runStreamingAttempt = async (
+      candidate: ModelAttemptConfig
+    ): Promise<boolean> => {
+      let hasStreamed = false;
+      let iterator: TextStreamIterator | null = null;
       try {
+        const stream = await raceWithTimeout(
+          ai.models.generateContentStream({
+            model: candidate.model,
+            contents,
+            config: {
+              systemInstruction,
+              ...(candidate.thinkingLevel
+                ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                : {}),
+            },
+          }),
+          FIRST_TOKEN_TIMEOUT_MS,
+          `${candidate.model} connect`
+        );
+
+        iterator = stream[Symbol.asyncIterator]() as TextStreamIterator;
+        let accumulated = '';
+
         while (true) {
           if (clientClosed) {
-            throw new Error('Client disconnected');
-          }
-          const step = await raceWithTimeout(
-            iterator.next(),
-            timeoutMs,
-            `${candidate.model} first token`
-          );
-          if (step.done) {
-            throw new Error('Empty response returned from model.');
-          }
-          const piece = step.value?.text ?? '';
-          if (piece) {
-            return { candidate, firstPiece: piece, iterator };
-          }
-        }
-      } catch (err) {
-        activeIterators.delete(iterator);
-        await iterator.return?.(undefined).catch(() => {});
-        throw err;
-      }
-    };
-
-    const acquireWinnerStream = async (
-      candidates: ModelAttemptConfig[]
-    ): Promise<ReadyStream> => {
-      const [primary, backup] = candidates;
-      if (!backup) {
-        return startCandidateFirstToken(primary, FIRST_TOKEN_TIMEOUT_MS);
-      }
-
-      return new Promise<ReadyStream>((resolve, reject) => {
-        let settled = false;
-        let lastErr: unknown = null;
-        let pending = 1;
-        let backupStarted = false;
-        let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
-
-        const finishWin = (winner: ReadyStream) => {
-          if (settled) {
-            activeIterators.delete(winner.iterator);
-            winner.iterator.return?.(undefined).catch(() => {});
-            return;
-          }
-          settled = true;
-          if (hedgeTimer) clearTimeout(hedgeTimer);
-          resolve(winner);
-        };
-
-        const handleAttemptFail = (model: string, err: unknown) => {
-          lastErr = err;
-          pending -= 1;
-
-          if (settled) return;
-
-          if (isAuthError(err)) {
-            settled = true;
-            if (hedgeTimer) clearTimeout(hedgeTimer);
-            reject(err);
-            return;
-          }
-
-          markModelCooldown(model, err);
-
-          if (!backupStarted && !clientClosed) {
-            launchBackup();
-            return;
-          }
-
-          if (pending <= 0) {
-            settled = true;
-            if (hedgeTimer) clearTimeout(hedgeTimer);
-            reject(lastErr);
-          }
-        };
-
-        const launchBackup = () => {
-          if (backupStarted || settled || clientClosed) return;
-          backupStarted = true;
-          if (hedgeTimer) {
-            clearTimeout(hedgeTimer);
-            hedgeTimer = null;
-          }
-          pending += 1;
-          startCandidateFirstToken(backup, FIRST_TOKEN_TIMEOUT_MS)
-            .then(finishWin)
-            .catch((err) => handleAttemptFail(backup.model, err));
-        };
-
-        hedgeTimer = setTimeout(() => {
-          launchBackup();
-        }, HEDGE_DELAY_MS);
-
-        startCandidateFirstToken(primary, FIRST_TOKEN_TIMEOUT_MS)
-          .then(finishWin)
-          .catch((err) => handleAttemptFail(primary.model, err));
-      });
-    };
-
-    const streamWinner = async (winner: ReadyStream): Promise<boolean> => {
-      await closeAllExcept(winner.iterator);
-
-      let accumulated = winner.firstPiece;
-      res.write(`data: ${JSON.stringify({ chunk: winner.firstPiece })}\n\n`);
-
-      try {
-        while (true) {
-          if (clientClosed) {
-            activeIterators.delete(winner.iterator);
-            await winner.iterator.return?.(undefined).catch(() => {});
+            await iterator.return?.(undefined).catch(() => {});
             res.end();
             return true;
           }
-          const step = await winner.iterator.next();
+          const nextPromise = iterator.next();
+          const step = hasStreamed
+            ? await nextPromise
+            : await raceWithTimeout(
+                nextPromise,
+                FIRST_TOKEN_TIMEOUT_MS,
+                `${candidate.model} first token`
+              );
+
           if (step.done) break;
+
           const piece = step.value?.text ?? '';
           if (piece) {
+            hasStreamed = true;
             accumulated += piece;
             res.write(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
           }
         }
-      } finally {
-        activeIterators.delete(winner.iterator);
-      }
 
-      const finalText = accumulated.trim();
-      if (!finalText) {
-        throw new Error('Empty response returned from model.');
-      }
+        const finalText = accumulated.trim();
+        if (!finalText) {
+          throw new Error('Empty response returned from model.');
+        }
 
-      res.write(`data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`);
-      res.end();
-      return true;
+        res.write(
+          `data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`
+        );
+        res.end();
+        return true;
+      } catch (err) {
+        if (iterator) {
+          await iterator.return?.(undefined).catch(() => {});
+        }
+        if (hasStreamed) {
+          // Stream already partially delivered; cannot switch models mid-sentence
+          throw Object.assign(
+            err instanceof Error ? err : new Error(String(err)),
+            { __partialStreamed: true }
+          );
+        }
+        throw err;
+      }
     };
 
     let lastError: unknown = null;
-    const ordered = getOrderedModels();
+    let primaryError: unknown = null;
+    const plan = getCandidatePlan();
 
-    try {
-      const winner = await acquireWinnerStream(ordered);
-      await streamWinner(winner);
-      return;
-    } catch (err) {
-      lastError = err;
-    }
+    // Round 1: Try each ready model sequentially (never wasting quota on parallel calls)
+    // Rounds 2-3: Retry primary/available models with jittered backoff if transient 503/504
+    for (let round = 0; round <= RETRY_DELAYS_MS.length; round++) {
+      if (clientClosed) {
+        res.end();
+        return;
+      }
 
-    // One fast jittered retry if both models failed transiently (e.g. 503 spike / timeout)
-    const status = getStatusCode(lastError);
-    if (!clientClosed && !isAuthError(lastError) && (status === 503 || status === 504)) {
-      await sleep(350 + Math.floor(Math.random() * 250));
-      if (!clientClosed) {
-        try {
-          const retryWinner = await startCandidateFirstToken(
-            ordered[0],
-            FIRST_TOKEN_TIMEOUT_MS
-          );
-          await streamWinner(retryWinner);
+      if (round > 0) {
+        const delay =
+          RETRY_DELAYS_MS[round - 1] + Math.floor(Math.random() * 250);
+        res.write(': keepalive\n\n');
+        await sleep(delay);
+        if (clientClosed) {
+          res.end();
           return;
-        } catch (retryErr) {
-          lastError = retryErr;
         }
+      }
+
+      const roundCandidates =
+        round === 0
+          ? plan
+          : getCandidatePlan().slice(0, round === RETRY_DELAYS_MS.length ? 1 : 2);
+
+      for (const candidate of roundCandidates) {
+        if (clientClosed) {
+          res.end();
+          return;
+        }
+        try {
+          const finished = await runStreamingAttempt(candidate);
+          if (finished) return;
+        } catch (err) {
+          lastError = err;
+          if (!primaryError) primaryError = err;
+
+          if ((err as { __partialStreamed?: boolean })?.__partialStreamed) {
+            const formatted = formatGeminiError(err);
+            res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+            res.end();
+            return;
+          }
+
+          if (isAuthError(err)) {
+            const formatted = formatGeminiError(err);
+            res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+            res.end();
+            return;
+          }
+
+          markModelCooldown(candidate.model, err);
+        }
+      }
+
+      const allDailyExhausted = MODEL_CHAIN.every(
+        (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
+      );
+      if (allDailyExhausted) {
+        break;
+      }
+
+      const status = getStatusCode(primaryError ?? lastError);
+      if (status !== 503 && status !== 504 && status !== 429) {
+        break;
       }
     }
 
-    await closeAllExcept();
+    // Final fallback: single non-streaming call on primary fast model in case streaming endpoint is congested
+    const allDailyExhausted = MODEL_CHAIN.every(
+      (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
+    );
+    if (!clientClosed && !isAuthError(lastError) && !allDailyExhausted) {
+      try {
+        res.write(': keepalive\n\n');
+        const fallbackCandidate = getCandidatePlan()[0] ?? MODEL_CHAIN[0];
+        const response = await raceWithTimeout(
+          ai.models.generateContent({
+            model: fallbackCandidate.model,
+            contents,
+            config: {
+              systemInstruction,
+              ...(fallbackCandidate.thinkingLevel
+                ? {
+                    thinkingConfig: {
+                      thinkingLevel: fallbackCandidate.thinkingLevel,
+                    },
+                  }
+                : {}),
+            },
+          }),
+          FIRST_TOKEN_TIMEOUT_MS,
+          `${fallbackCandidate.model} non-stream fallback`
+        );
+        const finalText = response.text?.trim();
+        if (finalText) {
+          res.write(
+            `data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`
+          );
+          res.end();
+          return;
+        }
+      } catch (fallbackErr) {
+        lastError = fallbackErr;
+        markModelCooldown((getCandidatePlan()[0] ?? MODEL_CHAIN[0]).model, fallbackErr);
+      }
+    }
 
     if (clientClosed) {
       res.end();
       return;
     }
 
-    const formatted = formatGeminiError(lastError);
+    // Prefer reporting 503 if primary hit 503 and backup hit quota 429
+    const reportErr =
+      getStatusCode(primaryError) === 503 && getStatusCode(lastError) === 429
+        ? primaryError
+        : lastError;
+    const formatted = formatGeminiError(reportErr);
     res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
     res.end();
   });
