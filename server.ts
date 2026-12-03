@@ -12,8 +12,41 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const SYSTEM_INSTRUCTION =
-  'You are a master text correction assistant. Respond ONLY with the corrected text.';
+function buildCorrectionPrompt(
+  text: string,
+  instructions: CorrectionInstructions
+): { systemInstruction: string; contents: string } {
+  const rules: string[] = [
+    'Fix all spelling, grammar, punctuation, and capitalization errors.',
+    instructions.use_contractions
+      ? 'Use natural contractions.'
+      : 'Expand contractions; avoid contracted forms.',
+    instructions.expand_abbreviations
+      ? 'Expand informal abbreviations.'
+      : 'Keep standard abbreviations as written.',
+    instructions.keep_text_concise
+      ? 'Keep wording concise without losing meaning.'
+      : 'Preserve original phrasing length.',
+    instructions.convert_slang_to_standard_english
+      ? 'Convert slang into standard English.'
+      : 'Keep casual wording and slang intact.',
+    instructions.preserve_tone
+      ? 'Preserve the original tone and voice.'
+      : 'Use a clean editorial tone.',
+    instructions.avoid_overpolishing
+      ? 'Make minimal edits; do not over-polish or rewrite.'
+      : 'Polish phrasing for flow and clarity.',
+    instructions.emoji_handling === 'remove'
+      ? 'Remove all emojis.'
+      : 'Keep existing emojis.',
+  ];
+
+  return {
+    systemInstruction:
+      `You are a master text correction assistant. Apply these rules to the text to edit and respond ONLY with the corrected text (no preamble, quotes, labels, or markdown fences), preserving paragraph breaks. Rules: ${rules.join(' ')}`,
+    contents: `Text to edit:\n\n${text}`,
+  };
+}
 
 function sanitizeInstructions(raw: unknown): CorrectionInstructions {
   if (!raw || typeof raw !== 'object') {
@@ -142,21 +175,31 @@ function getOrderedModels(): ModelAttemptConfig[] {
   const ready = MODEL_CHAIN.filter(
     (m) => (modelCooldowns.get(m.model) ?? 0) <= now
   );
-  if (ready.length > 0) return ready;
-  // If all models are in cooldown, try them in default order anyway
-  return MODEL_CHAIN;
+  const cooled = MODEL_CHAIN.filter(
+    (m) => (modelCooldowns.get(m.model) ?? 0) > now
+  );
+  // Always keep cooled models at the tail as fallback instead of dropping them completely
+  return ready.length > 0 ? [...ready, ...cooled] : MODEL_CHAIN;
 }
 
 function markModelCooldown(model: string, err: unknown) {
   const status = getStatusCode(err);
   if (status === 429 && isDailyQuotaExhausted(err)) {
     modelCooldowns.set(model, Date.now() + 10 * 60 * 1000);
-  } else if (status === 503 || status === 429) {
-    modelCooldowns.set(model, Date.now() + 60 * 1000);
+  } else if (status === 429) {
+    modelCooldowns.set(model, Date.now() + 20 * 1000);
+  } else if (status === 503) {
+    // Brief soft deprioritization so transient 503 doesn't lock out Flash-Lite for a full minute
+    modelCooldowns.set(model, Date.now() + 10 * 1000);
   }
 }
 
-const FIRST_TOKEN_TIMEOUT_MS = 4500;
+const HEDGE_DELAY_MS = 1600;
+const FIRST_TOKEN_TIMEOUT_MS = 6500;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function raceWithTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -189,7 +232,7 @@ function formatGeminiError(lastError: unknown): { status: number; message: strin
       'Daily free-tier request limit reached for your Gemini API key. You can upgrade to a paid tier or select a billing-enabled key in Settings > Secrets.';
   } else if (status === 503) {
     message =
-      'The Gemini model is experiencing temporary high demand. Please try again in a few moments.';
+      'Gemini servers are temporarily overloaded (503 high demand). Please click Process Correction again in a moment.';
   } else if (status === 504) {
     message =
       'The correction request timed out. Please try again in a moment.';
@@ -240,12 +283,10 @@ async function startServer() {
     }
 
     const sanitizedInstructions = sanitizeInstructions(instructions);
-    const fullPrompt = JSON.stringify({
-      task: 'master_text_correction',
-      instructions: sanitizedInstructions,
-      input: text,
-      output_format: 'corrected_text_only',
-    });
+    const { systemInstruction, contents } = buildCorrectionPrompt(
+      text,
+      sanitizedInstructions
+    );
 
     let lastError: unknown = null;
     const candidates = getOrderedModels();
@@ -254,9 +295,9 @@ async function startServer() {
       try {
         const response = await ai.models.generateContent({
           model: candidate.model,
-          contents: fullPrompt,
+          contents,
           config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
+            systemInstruction,
             ...(candidate.thinkingLevel
               ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
               : {}),
@@ -308,12 +349,10 @@ async function startServer() {
     }
 
     const sanitizedInstructions = sanitizeInstructions(instructions);
-    const fullPrompt = JSON.stringify({
-      task: 'master_text_correction',
-      instructions: sanitizedInstructions,
-      input: text,
-      output_format: 'corrected_text_only',
-    });
+    const { systemInstruction, contents } = buildCorrectionPrompt(
+      text,
+      sanitizedInstructions
+    );
 
     let clientClosed = false;
     res.on('close', () => {
@@ -327,87 +366,221 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    let lastError: unknown = null;
-    const ordered = getOrderedModels();
-    // Retry the primary fast model once immediately if it stalls before first token
-    const candidates: ModelAttemptConfig[] =
-      ordered.length > 0 ? [ordered[0], ...ordered] : MODEL_CHAIN;
+    type TextStreamIterator = {
+      next: () => Promise<IteratorResult<{ text?: string }>>;
+      return?: (value?: undefined) => Promise<unknown>;
+    };
 
-    for (const candidate of candidates) {
-      if (clientClosed) {
-        res.end();
-        return;
+    interface ReadyStream {
+      candidate: ModelAttemptConfig;
+      firstPiece: string;
+      iterator: TextStreamIterator;
+    }
+
+    const activeIterators = new Set<TextStreamIterator>();
+
+    const closeAllExcept = async (keep?: TextStreamIterator) => {
+      for (const it of Array.from(activeIterators)) {
+        if (it !== keep) {
+          activeIterators.delete(it);
+          await it.return?.(undefined).catch(() => {});
+        }
       }
+    };
 
-      let hasStreamed = false;
-      let iterator: AsyncIterator<{ text?: string }> | null = null;
+    const startCandidateFirstToken = async (
+      candidate: ModelAttemptConfig,
+      timeoutMs: number
+    ): Promise<ReadyStream> => {
+      const stream = await raceWithTimeout(
+        ai.models.generateContentStream({
+          model: candidate.model,
+          contents,
+          config: {
+            systemInstruction,
+            ...(candidate.thinkingLevel
+              ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+              : {}),
+          },
+        }),
+        timeoutMs,
+        `${candidate.model} connect`
+      );
+
+      const iterator = stream[Symbol.asyncIterator]() as TextStreamIterator;
+      activeIterators.add(iterator);
+
       try {
-        const stream = await raceWithTimeout(
-          ai.models.generateContentStream({
-            model: candidate.model,
-            contents: fullPrompt,
-            config: {
-              systemInstruction: SYSTEM_INSTRUCTION,
-              ...(candidate.thinkingLevel
-                ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
-                : {}),
-            },
-          }),
-          FIRST_TOKEN_TIMEOUT_MS,
-          `${candidate.model} connect`
-        );
-
-        iterator = stream[Symbol.asyncIterator]();
-        let accumulated = '';
-
         while (true) {
           if (clientClosed) {
-            await iterator.return?.().catch(() => {});
-            res.end();
+            throw new Error('Client disconnected');
+          }
+          const step = await raceWithTimeout(
+            iterator.next(),
+            timeoutMs,
+            `${candidate.model} first token`
+          );
+          if (step.done) {
+            throw new Error('Empty response returned from model.');
+          }
+          const piece = step.value?.text ?? '';
+          if (piece) {
+            return { candidate, firstPiece: piece, iterator };
+          }
+        }
+      } catch (err) {
+        activeIterators.delete(iterator);
+        await iterator.return?.(undefined).catch(() => {});
+        throw err;
+      }
+    };
+
+    const acquireWinnerStream = async (
+      candidates: ModelAttemptConfig[]
+    ): Promise<ReadyStream> => {
+      const [primary, backup] = candidates;
+      if (!backup) {
+        return startCandidateFirstToken(primary, FIRST_TOKEN_TIMEOUT_MS);
+      }
+
+      return new Promise<ReadyStream>((resolve, reject) => {
+        let settled = false;
+        let lastErr: unknown = null;
+        let pending = 1;
+        let backupStarted = false;
+        let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const finishWin = (winner: ReadyStream) => {
+          if (settled) {
+            activeIterators.delete(winner.iterator);
+            winner.iterator.return?.(undefined).catch(() => {});
+            return;
+          }
+          settled = true;
+          if (hedgeTimer) clearTimeout(hedgeTimer);
+          resolve(winner);
+        };
+
+        const handleAttemptFail = (model: string, err: unknown) => {
+          lastErr = err;
+          pending -= 1;
+
+          if (settled) return;
+
+          if (isAuthError(err)) {
+            settled = true;
+            if (hedgeTimer) clearTimeout(hedgeTimer);
+            reject(err);
             return;
           }
 
-          const nextPromise = iterator.next();
-          const step = hasStreamed
-            ? await nextPromise
-            : await raceWithTimeout(
-                nextPromise,
-                FIRST_TOKEN_TIMEOUT_MS,
-                `${candidate.model} first token`
-              );
+          markModelCooldown(model, err);
 
+          if (!backupStarted && !clientClosed) {
+            launchBackup();
+            return;
+          }
+
+          if (pending <= 0) {
+            settled = true;
+            if (hedgeTimer) clearTimeout(hedgeTimer);
+            reject(lastErr);
+          }
+        };
+
+        const launchBackup = () => {
+          if (backupStarted || settled || clientClosed) return;
+          backupStarted = true;
+          if (hedgeTimer) {
+            clearTimeout(hedgeTimer);
+            hedgeTimer = null;
+          }
+          pending += 1;
+          startCandidateFirstToken(backup, FIRST_TOKEN_TIMEOUT_MS)
+            .then(finishWin)
+            .catch((err) => handleAttemptFail(backup.model, err));
+        };
+
+        hedgeTimer = setTimeout(() => {
+          launchBackup();
+        }, HEDGE_DELAY_MS);
+
+        startCandidateFirstToken(primary, FIRST_TOKEN_TIMEOUT_MS)
+          .then(finishWin)
+          .catch((err) => handleAttemptFail(primary.model, err));
+      });
+    };
+
+    const streamWinner = async (winner: ReadyStream): Promise<boolean> => {
+      await closeAllExcept(winner.iterator);
+
+      let accumulated = winner.firstPiece;
+      res.write(`data: ${JSON.stringify({ chunk: winner.firstPiece })}\n\n`);
+
+      try {
+        while (true) {
+          if (clientClosed) {
+            activeIterators.delete(winner.iterator);
+            await winner.iterator.return?.(undefined).catch(() => {});
+            res.end();
+            return true;
+          }
+          const step = await winner.iterator.next();
           if (step.done) break;
-
           const piece = step.value?.text ?? '';
           if (piece) {
-            hasStreamed = true;
             accumulated += piece;
             res.write(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
           }
         }
-
-        const finalText = accumulated.trim();
-        if (!finalText) {
-          throw new Error('Empty response returned from model.');
-        }
-
-        res.write(`data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`);
-        res.end();
-        return;
-      } catch (err) {
-        if (iterator) {
-          await iterator.return?.().catch(() => {});
-        }
-        lastError = err;
-        if (clientClosed) {
-          res.end();
-          return;
-        }
-        if (hasStreamed || isAuthError(err)) {
-          break;
-        }
-        markModelCooldown(candidate.model, err);
+      } finally {
+        activeIterators.delete(winner.iterator);
       }
+
+      const finalText = accumulated.trim();
+      if (!finalText) {
+        throw new Error('Empty response returned from model.');
+      }
+
+      res.write(`data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`);
+      res.end();
+      return true;
+    };
+
+    let lastError: unknown = null;
+    const ordered = getOrderedModels();
+
+    try {
+      const winner = await acquireWinnerStream(ordered);
+      await streamWinner(winner);
+      return;
+    } catch (err) {
+      lastError = err;
+    }
+
+    // One fast jittered retry if both models failed transiently (e.g. 503 spike / timeout)
+    const status = getStatusCode(lastError);
+    if (!clientClosed && !isAuthError(lastError) && (status === 503 || status === 504)) {
+      await sleep(350 + Math.floor(Math.random() * 250));
+      if (!clientClosed) {
+        try {
+          const retryWinner = await startCandidateFirstToken(
+            ordered[0],
+            FIRST_TOKEN_TIMEOUT_MS
+          );
+          await streamWinner(retryWinner);
+          return;
+        } catch (retryErr) {
+          lastError = retryErr;
+        }
+      }
+    }
+
+    await closeAllExcept();
+
+    if (clientClosed) {
+      res.end();
+      return;
     }
 
     const formatted = formatGeminiError(lastError);

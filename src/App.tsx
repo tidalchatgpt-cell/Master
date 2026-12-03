@@ -90,6 +90,10 @@ export default function App() {
     }
   }, [history]);
 
+  useEffect(() => {
+    fetch('/api/health').catch(() => {});
+  }, []);
+
   const inputWords = useMemo(() => countWords(inputText), [inputText]);
   const outputWords = useMemo(
     () => countWords(correctedText),
