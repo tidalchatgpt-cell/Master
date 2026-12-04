@@ -108,13 +108,18 @@ function getAiClient(): GoogleGenAI | null {
   cachedAi = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 25000,
+      timeout: 15000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
   return cachedAi;
+}
+
+function resetAiClient() {
+  cachedAi = null;
+  cachedApiKey = null;
 }
 
 function getStatusCode(err: unknown): number {
@@ -191,11 +196,14 @@ function markModelCooldown(model: string, err: unknown) {
     transientCooldowns.set(model, Date.now() + 15 * 1000);
   } else if (status === 503 || status === 504) {
     transientCooldowns.set(model, Date.now() + 5 * 1000);
+    if (status === 504) {
+      resetAiClient();
+    }
   }
 }
 
-const FIRST_TOKEN_TIMEOUT_MS = 12000;
-const RETRY_DELAYS_MS = [350, 850, 1500];
+const FIRST_TOKEN_TIMEOUT_MS = 5000;
+const RETRY_DELAYS_MS = [250, 600, 1200];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

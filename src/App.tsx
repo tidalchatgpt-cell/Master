@@ -165,7 +165,7 @@ export default function App() {
       controller.abort();
     }, 60000);
 
-    try {
+    const runAttempt = async (): Promise<string> => {
       const response = await fetch('/api/correct-stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -199,7 +199,7 @@ export default function App() {
           if (done) break;
           if (requestId !== activeRequestIdRef.current) {
             await reader.cancel().catch(() => {});
-            return;
+            return '';
           }
           buffer += decoder.decode(value, { stream: true });
 
@@ -236,6 +236,42 @@ export default function App() {
           typeof data?.correctedText === 'string'
             ? data.correctedText.trim()
             : '';
+      }
+
+      return finalResult;
+    };
+
+    try {
+      let finalResult = '';
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          finalResult = await runAttempt();
+          break;
+        } catch (attemptErr) {
+          const msg =
+            attemptErr instanceof Error ? attemptErr.message : '';
+          const isTransient =
+            msg.includes('503') ||
+            msg.toLowerCase().includes('high demand') ||
+            msg.toLowerCase().includes('overloaded') ||
+            msg.toLowerCase().includes('timed out');
+          const aborted =
+            attemptErr instanceof DOMException &&
+            attemptErr.name === 'AbortError';
+
+          if (
+            attempt === 0 &&
+            !aborted &&
+            !timedOut &&
+            isTransient &&
+            requestId === activeRequestIdRef.current
+          ) {
+            setStreamingText('');
+            await new Promise((r) => setTimeout(r, 350));
+            continue;
+          }
+          throw attemptErr;
+        }
       }
 
       if (requestId !== activeRequestIdRef.current) return;
