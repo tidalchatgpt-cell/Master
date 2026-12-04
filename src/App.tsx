@@ -211,7 +211,17 @@ export default function App() {
               .split(/\r?\n/)
               .find((l) => l.startsWith('data: '));
             if (!line) continue;
-            const payload = JSON.parse(line.slice(6).trim());
+            let payload: {
+              error?: unknown;
+              chunk?: unknown;
+              done?: unknown;
+              correctedText?: unknown;
+            };
+            try {
+              payload = JSON.parse(line.slice(6).trim());
+            } catch {
+              continue;
+            }
             if (typeof payload.error === 'string') {
               throw new Error(payload.error);
             }

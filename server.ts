@@ -203,7 +203,9 @@ function markModelCooldown(model: string, err: unknown) {
 }
 
 const FIRST_TOKEN_TIMEOUT_MS = 5000;
-const RETRY_DELAYS_MS = [250, 600, 1200];
+const CHUNK_TIMEOUT_MS = 10000;
+const MAX_SERVER_ELAPSED_MS = 18000;
+const RETRY_DELAYS_MS = [250, 600];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -387,6 +389,19 @@ async function startServer() {
       return?: (value?: undefined) => Promise<unknown>;
     };
 
+    const requestStartedAt = Date.now();
+    const hasTimeBudget = () => Date.now() - requestStartedAt < MAX_SERVER_ELAPSED_MS;
+
+    const detachAndCloseIterator = (it: TextStreamIterator | null) => {
+      if (!it) return;
+      // Never await .return() on a potentially hung async generator (causes ECMA AsyncGeneratorEnqueue deadlock)
+      try {
+        void it.return?.(undefined)?.catch(() => {});
+      } catch {
+        // ignore
+      }
+    };
+
     const runStreamingAttempt = async (
       candidate: ModelAttemptConfig
     ): Promise<boolean> => {
@@ -413,18 +428,21 @@ async function startServer() {
 
         while (true) {
           if (clientClosed) {
-            await iterator.return?.(undefined).catch(() => {});
+            detachAndCloseIterator(iterator);
             res.end();
             return true;
           }
           const nextPromise = iterator.next();
-          const step = hasStreamed
-            ? await nextPromise
-            : await raceWithTimeout(
-                nextPromise,
-                FIRST_TOKEN_TIMEOUT_MS,
-                `${candidate.model} first token`
-              );
+          // Prevent unhandled rejection if raceWithTimeout fires first and nextPromise rejects later
+          nextPromise.catch(() => {});
+
+          const step = await raceWithTimeout(
+            nextPromise,
+            hasStreamed ? CHUNK_TIMEOUT_MS : FIRST_TOKEN_TIMEOUT_MS,
+            hasStreamed
+              ? `${candidate.model} stream chunk`
+              : `${candidate.model} first token`
+          );
 
           if (step.done) break;
 
@@ -447,9 +465,7 @@ async function startServer() {
         res.end();
         return true;
       } catch (err) {
-        if (iterator) {
-          await iterator.return?.(undefined).catch(() => {});
-        }
+        detachAndCloseIterator(iterator);
         if (hasStreamed) {
           // Stream already partially delivered; cannot switch models mid-sentence
           throw Object.assign(
@@ -474,8 +490,9 @@ async function startServer() {
       }
 
       if (round > 0) {
+        if (!hasTimeBudget()) break;
         const delay =
-          RETRY_DELAYS_MS[round - 1] + Math.floor(Math.random() * 250);
+          RETRY_DELAYS_MS[round - 1] + Math.floor(Math.random() * 200);
         res.write(': keepalive\n\n');
         await sleep(delay);
         if (clientClosed) {
@@ -494,6 +511,7 @@ async function startServer() {
           res.end();
           return;
         }
+        if (round > 0 && !hasTimeBudget()) break;
         try {
           const finished = await runStreamingAttempt(candidate);
           if (finished) return;
@@ -522,7 +540,7 @@ async function startServer() {
       const allDailyExhausted = MODEL_CHAIN.every(
         (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
       );
-      if (allDailyExhausted) {
+      if (allDailyExhausted || !hasTimeBudget()) {
         break;
       }
 
@@ -536,7 +554,7 @@ async function startServer() {
     const allDailyExhausted = MODEL_CHAIN.every(
       (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
     );
-    if (!clientClosed && !isAuthError(lastError) && !allDailyExhausted) {
+    if (!clientClosed && !isAuthError(lastError) && !allDailyExhausted && hasTimeBudget()) {
       try {
         res.write(': keepalive\n\n');
         const fallbackCandidate = getCandidatePlan()[0] ?? MODEL_CHAIN[0];
