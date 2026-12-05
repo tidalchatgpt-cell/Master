@@ -16,35 +16,24 @@ function buildCorrectionPrompt(
   text: string,
   instructions: CorrectionInstructions
 ): { systemInstruction: string; contents: string } {
-  const rules: string[] = [
-    'Fix all spelling, grammar, punctuation, and capitalization errors.',
-    instructions.use_contractions
-      ? 'Use natural contractions.'
-      : 'Expand contractions; avoid contracted forms.',
+  const flags = [
+    'fix spelling/grammar/punctuation/capitalization',
+    instructions.use_contractions ? 'use contractions' : 'no contractions',
     instructions.expand_abbreviations
-      ? 'Expand informal abbreviations.'
-      : 'Keep standard abbreviations as written.',
-    instructions.keep_text_concise
-      ? 'Keep wording concise without losing meaning.'
-      : 'Preserve original phrasing length.',
+      ? 'expand abbreviations'
+      : 'keep abbreviations',
+    instructions.keep_text_concise ? 'concise' : 'keep length',
     instructions.convert_slang_to_standard_english
-      ? 'Convert slang into standard English.'
-      : 'Keep casual wording and slang intact.',
-    instructions.preserve_tone
-      ? 'Preserve the original tone and voice.'
-      : 'Use a clean editorial tone.',
-    instructions.avoid_overpolishing
-      ? 'Make minimal edits; do not over-polish or rewrite.'
-      : 'Polish phrasing for flow and clarity.',
-    instructions.emoji_handling === 'remove'
-      ? 'Remove all emojis.'
-      : 'Keep existing emojis.',
+      ? 'standard English (no slang)'
+      : 'keep slang',
+    instructions.preserve_tone ? 'preserve tone' : 'editorial tone',
+    instructions.avoid_overpolishing ? 'minimal edits' : 'polish flow',
+    instructions.emoji_handling === 'remove' ? 'remove emojis' : 'keep emojis',
   ];
 
   return {
-    systemInstruction:
-      `You are a master text correction assistant. Apply these rules to the text to edit and respond ONLY with the corrected text (no preamble, quotes, labels, or markdown fences), preserving paragraph breaks. Rules: ${rules.join(' ')}`,
-    contents: `Text to edit:\n\n${text}`,
+    systemInstruction: `Text corrector. Correct the Draft and output ONLY the corrected text (no "Draft:" prefix, quotes, or notes), preserving paragraphs. Rules: ${flags.join('; ')}.`,
+    contents: `Draft:\n${text}`,
   };
 }
 
@@ -122,13 +111,42 @@ function resetAiClient() {
   cachedApiKey = null;
 }
 
+function getGroqApiKey(): string | null {
+  const rawKey = process.env.GROQ_API_KEY?.trim() ?? '';
+  const apiKey = rawKey
+    .replace(/^GROQ_API_KEY\s*=\s*/i, '')
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+  if (!apiKey || apiKey === 'MY_GROQ_API_KEY') {
+    return null;
+  }
+  return apiKey;
+}
+
+const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'] as const;
+const groqCooldowns = new Map<string, number>();
+
+function getReadyGroqModels(): string[] {
+  const now = Date.now();
+  return GROQ_MODELS.filter((m) => (groqCooldowns.get(m) ?? 0) <= now);
+}
+
+function markGroqCooldown(model: string, status: number) {
+  if (status === 401 || status === 403) {
+    groqCooldowns.set(model, Date.now() + 5 * 60 * 1000);
+  } else if (status === 429) {
+    groqCooldowns.set(model, Date.now() + 20 * 1000);
+  }
+}
+
 function getStatusCode(err: unknown): number {
   if (err && typeof err === 'object') {
     const anyErr = err as { status?: number; code?: number; message?: string };
     if (typeof anyErr.status === 'number') return anyErr.status;
     if (typeof anyErr.code === 'number') return anyErr.code;
     const msg = anyErr.message ?? '';
-    if (msg.includes('403') || msg.includes('PERMISSION_DENIED')) return 403;
+    if (msg.includes('401') || msg.includes('403') || msg.includes('PERMISSION_DENIED')) return 403;
     if (msg.includes('404') || msg.includes('NOT_FOUND')) return 404;
     if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) return 429;
     if (msg.includes('503') || msg.includes('UNAVAILABLE')) return 503;
@@ -146,7 +164,7 @@ function getStatusCode(err: unknown): number {
 
 function isAuthError(err: unknown): boolean {
   const status = getStatusCode(err);
-  if (status === 403) return true;
+  if (status === 401 || status === 403) return true;
   if (status === 400) {
     const msg = err instanceof Error ? err.message : String(err ?? '');
     return msg.includes('API_KEY_INVALID') || msg.includes('API key');
@@ -166,15 +184,21 @@ function isDailyQuotaExhausted(err: unknown): boolean {
 interface ModelAttemptConfig {
   model: string;
   thinkingLevel?: ThinkingLevel;
+  firstTokenTimeoutMs: number;
 }
 
 const MODEL_CHAIN: ModelAttemptConfig[] = [
-  { model: 'gemini-3.1-flash-lite' },
-  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+  { model: 'gemini-3.1-flash-lite', firstTokenTimeoutMs: 2800 },
+  {
+    model: 'gemini-4-hydrogen',
+    thinkingLevel: ThinkingLevel.LOW,
+    firstTokenTimeoutMs: 5500,
+  },
 ];
 
 const dailyQuotaCooldowns = new Map<string, number>();
-const transientCooldowns = new Map<string, number>();
+const rateLimitCooldowns = new Map<string, number>();
+let consecutiveTimeouts = 0;
 
 function getCandidatePlan(): ModelAttemptConfig[] {
   const now = Date.now();
@@ -183,8 +207,8 @@ function getCandidatePlan(): ModelAttemptConfig[] {
   );
   const pool = nonDailyExhausted.length > 0 ? nonDailyExhausted : MODEL_CHAIN;
 
-  const ready = pool.filter((m) => (transientCooldowns.get(m.model) ?? 0) <= now);
-  const cooled = pool.filter((m) => (transientCooldowns.get(m.model) ?? 0) > now);
+  const ready = pool.filter((m) => (rateLimitCooldowns.get(m.model) ?? 0) <= now);
+  const cooled = pool.filter((m) => (rateLimitCooldowns.get(m.model) ?? 0) > now);
   return [...ready, ...cooled];
 }
 
@@ -193,19 +217,21 @@ function markModelCooldown(model: string, err: unknown) {
   if (status === 429 && isDailyQuotaExhausted(err)) {
     dailyQuotaCooldowns.set(model, Date.now() + 10 * 60 * 1000);
   } else if (status === 429) {
-    transientCooldowns.set(model, Date.now() + 15 * 1000);
-  } else if (status === 503 || status === 504) {
-    transientCooldowns.set(model, Date.now() + 5 * 1000);
-    if (status === 504) {
+    rateLimitCooldowns.set(model, Date.now() + 15 * 1000);
+  } else if (status === 504) {
+    consecutiveTimeouts += 1;
+    if (consecutiveTimeouts >= 2) {
+      consecutiveTimeouts = 0;
       resetAiClient();
     }
+  } else {
+    consecutiveTimeouts = 0;
   }
 }
 
-const FIRST_TOKEN_TIMEOUT_MS = 5000;
 const CHUNK_TIMEOUT_MS = 10000;
-const MAX_SERVER_ELAPSED_MS = 18000;
-const RETRY_DELAYS_MS = [250, 600];
+const MAX_SERVER_ELAPSED_MS = 16000;
+const RETRY_DELAYS_MS = [200, 500];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -229,33 +255,90 @@ function raceWithTimeout<T>(promise: Promise<T>, ms: number, label: string): Pro
   });
 }
 
-function formatGeminiError(lastError: unknown): { status: number; message: string } {
+function formatProviderError(
+  lastError: unknown,
+  provider: 'groq' | 'gemini' = 'gemini'
+): { status: number; message: string } {
   const status = getStatusCode(lastError);
   const rawMsg = lastError instanceof Error ? lastError.message : '';
   let message = 'Failed to process text correction. Please try again.';
 
   if (isAuthError(lastError)) {
     message =
-      'Unable to authenticate with Gemini API. Please check your API key in Settings > Secrets.';
+      provider === 'groq'
+        ? 'Unable to authenticate with Groq API. Please check GROQ_API_KEY in Settings > Secrets.'
+        : 'Unable to authenticate with Gemini API. Please check your API key in Settings > Secrets.';
   } else if (status === 429) {
     message =
-      'Gemini API rate or daily free-tier limit reached. Wait a moment or use a billing-enabled key in Settings > Secrets.';
+      'API rate or daily free-tier limit reached. Wait a moment or check your key quota in Settings > Secrets.';
   } else if (status === 503) {
     message =
-      'Gemini servers are experiencing temporary high demand (503). Please try again in a few moments.';
+      'AI servers are experiencing temporary high demand (503). Please try again in a few moments.';
   } else if (status === 504) {
-    message =
-      'The correction request timed out. Please try again.';
+    message = 'The correction request timed out. Please try again.';
   } else if (rawMsg) {
     message = rawMsg;
   }
 
-  console.error('[Gemini Error]', status, rawMsg);
+  console.error(`[${provider.toUpperCase()} Error]`, status, rawMsg);
 
   return {
     status: status >= 400 && status < 600 ? status : 500,
     message,
   };
+}
+
+function formatGeminiError(lastError: unknown): { status: number; message: string } {
+  return formatProviderError(lastError, 'gemini');
+}
+
+async function runGroqJson(
+  groqKey: string,
+  model: string,
+  systemInstruction: string,
+  contents: string
+): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(GROQ_ENDPOINT, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${groqKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: contents },
+        ],
+        stream: false,
+        reasoning_effort: 'low',
+        include_reasoning: false,
+      }),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      throw Object.assign(
+        new Error(errText || `Groq API error (${response.status})`),
+        { status: response.status }
+      );
+    }
+
+    const data = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const text = data.choices?.[0]?.message?.content?.trim();
+    if (!text) {
+      throw new Error('Empty response returned from Groq.');
+    }
+    return text;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function startServer() {
@@ -283,11 +366,12 @@ async function startServer() {
       return;
     }
 
+    const groqKey = getGroqApiKey();
     const ai = getAiClient();
-    if (!ai) {
+    if (!groqKey && !ai) {
       res.status(500).json({
         error:
-          'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
+          'API key is not configured. Please add GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets.',
       });
       return;
     }
@@ -299,45 +383,68 @@ async function startServer() {
     );
 
     let lastError: unknown = null;
-    const candidates = getCandidatePlan();
+    let lastProvider: 'groq' | 'gemini' = 'gemini';
 
-    for (let round = 0; round < 3; round++) {
-      for (const candidate of candidates) {
+    if (groqKey) {
+      for (const model of getReadyGroqModels()) {
         try {
-          const response = await ai.models.generateContent({
-            model: candidate.model,
-            contents,
-            config: {
-              systemInstruction,
-              ...(candidate.thinkingLevel
-                ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
-                : {}),
-            },
-          });
-
-          const correctedText = response.text?.trim();
-          if (!correctedText) {
-            throw new Error('Empty response returned from model.');
-          }
-
+          const correctedText = await runGroqJson(
+            groqKey,
+            model,
+            systemInstruction,
+            contents
+          );
           res.json({ correctedText });
           return;
         } catch (err) {
           lastError = err;
-          markModelCooldown(candidate.model, err);
-          if (isAuthError(err)) {
-            const formatted = formatGeminiError(lastError);
-            res.status(formatted.status).json({ error: formatted.message });
-            return;
-          }
+          lastProvider = 'groq';
+          markGroqCooldown(model, getStatusCode(err));
         }
       }
-      const errStatus = getStatusCode(lastError);
-      if (errStatus !== 503 && errStatus !== 504) break;
-      await sleep(RETRY_DELAYS_MS[round] ?? 1000);
     }
 
-    const formatted = formatGeminiError(lastError);
+    if (ai) {
+      const candidates = getCandidatePlan();
+      for (let round = 0; round < 3; round++) {
+        for (const candidate of candidates) {
+          try {
+            const response = await ai.models.generateContent({
+              model: candidate.model,
+              contents,
+              config: {
+                systemInstruction,
+                ...(candidate.thinkingLevel
+                  ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                  : {}),
+              },
+            });
+
+            const correctedText = response.text?.trim();
+            if (!correctedText) {
+              throw new Error('Empty response returned from model.');
+            }
+
+            res.json({ correctedText });
+            return;
+          } catch (err) {
+            lastError = err;
+            lastProvider = 'gemini';
+            markModelCooldown(candidate.model, err);
+            if (isAuthError(err)) {
+              const formatted = formatGeminiError(lastError);
+              res.status(formatted.status).json({ error: formatted.message });
+              return;
+            }
+          }
+        }
+        const errStatus = getStatusCode(lastError);
+        if (errStatus !== 503 && errStatus !== 504) break;
+        await sleep(RETRY_DELAYS_MS[round] ?? 1000);
+      }
+    }
+
+    const formatted = formatProviderError(lastError, lastProvider);
     res.status(formatted.status).json({ error: formatted.message });
   });
 
@@ -356,11 +463,12 @@ async function startServer() {
       return;
     }
 
+    const groqKey = getGroqApiKey();
     const ai = getAiClient();
-    if (!ai) {
+    if (!groqKey && !ai) {
       res.status(500).json({
         error:
-          'Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.',
+          'API key is not configured. Please add GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets.',
       });
       return;
     }
@@ -402,9 +510,125 @@ async function startServer() {
       }
     };
 
+    const runGroqStreamingAttempt = async (model: string): Promise<boolean> => {
+      if (!groqKey) return false;
+      const controller = new AbortController();
+      let hasStreamed = false;
+      let timeoutId: ReturnType<typeof setTimeout> | null = setTimeout(
+        () => controller.abort(),
+        3500
+      );
+
+      const refreshTimeout = (ms: number) => {
+        if (timeoutId) clearTimeout(timeoutId);
+        timeoutId = setTimeout(() => controller.abort(), ms);
+      };
+
+      const onClientAbort = () => controller.abort();
+      res.once('close', onClientAbort);
+
+      try {
+        const upstream = await fetch(GROQ_ENDPOINT, {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            Authorization: `Bearer ${groqKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: contents },
+            ],
+            stream: true,
+            reasoning_effort: 'low',
+            include_reasoning: false,
+          }),
+        });
+
+        if (!upstream.ok) {
+          const errBody = await upstream.text().catch(() => '');
+          throw Object.assign(
+            new Error(errBody || `Groq API error (${upstream.status})`),
+            { status: upstream.status }
+          );
+        }
+
+        if (!upstream.body) {
+          throw new Error('Empty stream returned from Groq.');
+        }
+
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let accumulated = '';
+
+        while (true) {
+          if (clientClosed) {
+            await reader.cancel().catch(() => {});
+            res.end();
+            return true;
+          }
+
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+
+            try {
+              const parsed = JSON.parse(dataStr) as {
+                choices?: Array<{ delta?: { content?: string } }>;
+              };
+              const piece = parsed.choices?.[0]?.delta?.content ?? '';
+              if (piece) {
+                hasStreamed = true;
+                refreshTimeout(CHUNK_TIMEOUT_MS);
+                accumulated += piece;
+                res.write(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
+              }
+            } catch {
+              // ignore partial SSE JSON lines
+            }
+          }
+        }
+
+        const finalText = accumulated.trim();
+        if (!finalText) {
+          throw new Error('Empty response returned from Groq.');
+        }
+
+        res.write(
+          `data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`
+        );
+        res.end();
+        return true;
+      } catch (err) {
+        if (hasStreamed) {
+          throw Object.assign(
+            err instanceof Error ? err : new Error(String(err)),
+            { __partialStreamed: true }
+          );
+        }
+        throw err;
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        res.off('close', onClientAbort);
+      }
+    };
+
     const runStreamingAttempt = async (
       candidate: ModelAttemptConfig
     ): Promise<boolean> => {
+      if (!ai) return false;
       let hasStreamed = false;
       let iterator: TextStreamIterator | null = null;
       try {
@@ -419,7 +643,7 @@ async function startServer() {
                 : {}),
             },
           }),
-          FIRST_TOKEN_TIMEOUT_MS,
+          candidate.firstTokenTimeoutMs,
           `${candidate.model} connect`
         );
 
@@ -438,7 +662,7 @@ async function startServer() {
 
           const step = await raceWithTimeout(
             nextPromise,
-            hasStreamed ? CHUNK_TIMEOUT_MS : FIRST_TOKEN_TIMEOUT_MS,
+            hasStreamed ? CHUNK_TIMEOUT_MS : candidate.firstTokenTimeoutMs,
             hasStreamed
               ? `${candidate.model} stream chunk`
               : `${candidate.model} first token`
@@ -448,6 +672,7 @@ async function startServer() {
 
           const piece = step.value?.text ?? '';
           if (piece) {
+            consecutiveTimeouts = 0;
             hasStreamed = true;
             accumulated += piece;
             res.write(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
@@ -479,114 +704,143 @@ async function startServer() {
 
     let lastError: unknown = null;
     let primaryError: unknown = null;
-    const plan = getCandidatePlan();
+    let lastProvider: 'groq' | 'gemini' = 'gemini';
 
-    // Round 1: Try each ready model sequentially (never wasting quota on parallel calls)
-    // Rounds 2-3: Retry primary/available models with jittered backoff if transient 503/504
-    for (let round = 0; round <= RETRY_DELAYS_MS.length; round++) {
-      if (clientClosed) {
-        res.end();
-        return;
-      }
-
-      if (round > 0) {
-        if (!hasTimeBudget()) break;
-        const delay =
-          RETRY_DELAYS_MS[round - 1] + Math.floor(Math.random() * 200);
-        res.write(': keepalive\n\n');
-        await sleep(delay);
+    // 1) Try Groq first when GROQ_API_KEY is configured for sub-second responses
+    if (groqKey) {
+      for (const groqModel of getReadyGroqModels()) {
         if (clientClosed) {
           res.end();
           return;
         }
-      }
-
-      const roundCandidates =
-        round === 0
-          ? plan
-          : getCandidatePlan().slice(0, round === RETRY_DELAYS_MS.length ? 1 : 2);
-
-      for (const candidate of roundCandidates) {
-        if (clientClosed) {
-          res.end();
-          return;
-        }
-        if (round > 0 && !hasTimeBudget()) break;
         try {
-          const finished = await runStreamingAttempt(candidate);
+          const finished = await runGroqStreamingAttempt(groqModel);
           if (finished) return;
         } catch (err) {
           lastError = err;
-          if (!primaryError) primaryError = err;
-
+          lastProvider = 'groq';
           if ((err as { __partialStreamed?: boolean })?.__partialStreamed) {
-            const formatted = formatGeminiError(err);
+            const formatted = formatProviderError(err, 'groq');
             res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
             res.end();
             return;
           }
-
-          if (isAuthError(err)) {
-            const formatted = formatGeminiError(err);
-            res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
-            res.end();
-            return;
-          }
-
-          markModelCooldown(candidate.model, err);
+          markGroqCooldown(groqModel, getStatusCode(err));
         }
-      }
-
-      const allDailyExhausted = MODEL_CHAIN.every(
-        (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
-      );
-      if (allDailyExhausted || !hasTimeBudget()) {
-        break;
-      }
-
-      const status = getStatusCode(primaryError ?? lastError);
-      if (status !== 503 && status !== 504 && status !== 429) {
-        break;
       }
     }
 
-    // Final fallback: single non-streaming call on primary fast model in case streaming endpoint is congested
-    const allDailyExhausted = MODEL_CHAIN.every(
-      (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
-    );
-    if (!clientClosed && !isAuthError(lastError) && !allDailyExhausted && hasTimeBudget()) {
-      try {
-        res.write(': keepalive\n\n');
-        const fallbackCandidate = getCandidatePlan()[0] ?? MODEL_CHAIN[0];
-        const response = await raceWithTimeout(
-          ai.models.generateContent({
-            model: fallbackCandidate.model,
-            contents,
-            config: {
-              systemInstruction,
-              ...(fallbackCandidate.thinkingLevel
-                ? {
-                    thinkingConfig: {
-                      thinkingLevel: fallbackCandidate.thinkingLevel,
-                    },
-                  }
-                : {}),
-            },
-          }),
-          FIRST_TOKEN_TIMEOUT_MS,
-          `${fallbackCandidate.model} non-stream fallback`
-        );
-        const finalText = response.text?.trim();
-        if (finalText) {
-          res.write(
-            `data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`
-          );
+    // 2) Fallback (or primary if no GROQ_API_KEY): Gemini with retries
+    if (ai) {
+      const plan = getCandidatePlan();
+
+      for (let round = 0; round <= RETRY_DELAYS_MS.length; round++) {
+        if (clientClosed) {
           res.end();
           return;
         }
-      } catch (fallbackErr) {
-        lastError = fallbackErr;
-        markModelCooldown((getCandidatePlan()[0] ?? MODEL_CHAIN[0]).model, fallbackErr);
+
+        if (round > 0) {
+          if (!hasTimeBudget()) break;
+          const delay =
+            RETRY_DELAYS_MS[round - 1] + Math.floor(Math.random() * 200);
+          res.write(': keepalive\n\n');
+          await sleep(delay);
+          if (clientClosed) {
+            res.end();
+            return;
+          }
+        }
+
+        const roundCandidates =
+          round === 0
+            ? plan
+            : getCandidatePlan().slice(0, round === RETRY_DELAYS_MS.length ? 1 : 2);
+
+        for (const candidate of roundCandidates) {
+          if (clientClosed) {
+            res.end();
+            return;
+          }
+          if (round > 0 && !hasTimeBudget()) break;
+          try {
+            const finished = await runStreamingAttempt(candidate);
+            if (finished) return;
+          } catch (err) {
+            lastError = err;
+            lastProvider = 'gemini';
+            if (!primaryError) primaryError = err;
+
+            if ((err as { __partialStreamed?: boolean })?.__partialStreamed) {
+              const formatted = formatGeminiError(err);
+              res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+              res.end();
+              return;
+            }
+
+            if (isAuthError(err)) {
+              const formatted = formatGeminiError(err);
+              res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+              res.end();
+              return;
+            }
+
+            markModelCooldown(candidate.model, err);
+          }
+        }
+
+        const allDailyExhausted = MODEL_CHAIN.every(
+          (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
+        );
+        if (allDailyExhausted || !hasTimeBudget()) {
+          break;
+        }
+
+        const status = getStatusCode(primaryError ?? lastError);
+        if (status !== 503 && status !== 504 && status !== 429) {
+          break;
+        }
+      }
+
+      // Final fallback: single non-streaming call on primary fast Gemini model
+      const allDailyExhausted = MODEL_CHAIN.every(
+        (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
+      );
+      if (!clientClosed && !isAuthError(lastError) && !allDailyExhausted && hasTimeBudget()) {
+        try {
+          res.write(': keepalive\n\n');
+          const fallbackCandidate = getCandidatePlan()[0] ?? MODEL_CHAIN[0];
+          const response = await raceWithTimeout(
+            ai.models.generateContent({
+              model: fallbackCandidate.model,
+              contents,
+              config: {
+                systemInstruction,
+                ...(fallbackCandidate.thinkingLevel
+                  ? {
+                      thinkingConfig: {
+                        thinkingLevel: fallbackCandidate.thinkingLevel,
+                      },
+                    }
+                  : {}),
+              },
+            }),
+            fallbackCandidate.firstTokenTimeoutMs + 2000,
+            `${fallbackCandidate.model} non-stream fallback`
+          );
+          const finalText = response.text?.trim();
+          if (finalText) {
+            res.write(
+              `data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`
+            );
+            res.end();
+            return;
+          }
+        } catch (fallbackErr) {
+          lastError = fallbackErr;
+          lastProvider = 'gemini';
+          markModelCooldown((getCandidatePlan()[0] ?? MODEL_CHAIN[0]).model, fallbackErr);
+        }
       }
     }
 
@@ -595,12 +849,11 @@ async function startServer() {
       return;
     }
 
-    // Prefer reporting 503 if primary hit 503 and backup hit quota 429
     const reportErr =
       getStatusCode(primaryError) === 503 && getStatusCode(lastError) === 429
         ? primaryError
         : lastError;
-    const formatted = formatGeminiError(reportErr);
+    const formatted = formatProviderError(reportErr, lastProvider);
     res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
     res.end();
   });

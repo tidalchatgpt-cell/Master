@@ -91,7 +91,19 @@ export default function App() {
   }, [history]);
 
   useEffect(() => {
+    let lastWarm = Date.now();
     fetch('/api/health').catch(() => {});
+    const onVisible = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - lastWarm > 180000
+      ) {
+        lastWarm = Date.now();
+        fetch('/api/health').catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
   }, []);
 
   const inputWords = useMemo(() => countWords(inputText), [inputText]);
