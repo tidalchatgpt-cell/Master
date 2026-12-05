@@ -16,6 +16,7 @@ function buildCorrectionPrompt(
   text: string,
   instructions: CorrectionInstructions
 ): { systemInstruction: string; contents: string } {
+  const userUsesDash = text.includes('—') || text.includes('--');
   const flags = [
     'always fix spelling, grammar, punctuation, and capitalization (sentence starts, "I", and proper nouns/days/months)',
     instructions.use_contractions ? 'use contractions' : 'no contractions',
@@ -31,6 +32,9 @@ function buildCorrectionPrompt(
       : 'editorial tone',
     instructions.avoid_overpolishing ? 'minimal rewording' : 'polish flow',
     instructions.emoji_handling === 'remove' ? 'remove emojis' : 'keep emojis',
+    userUsesDash
+      ? 'keep em-dashes (—) where used or clearly needed; do not add extra ones'
+      : 'do NOT insert em-dashes (—) unless strictly necessary; prefer commas, periods, or parentheses',
   ];
 
   return {
