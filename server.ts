@@ -17,7 +17,7 @@ function buildCorrectionPrompt(
   instructions: CorrectionInstructions
 ): { systemInstruction: string; contents: string } {
   const flags = [
-    'fix spelling/grammar/punctuation/capitalization',
+    'always fix spelling, grammar, punctuation, and capitalization (sentence starts, "I", and proper nouns/days/months)',
     instructions.use_contractions ? 'use contractions' : 'no contractions',
     instructions.expand_abbreviations
       ? 'expand abbreviations'
@@ -26,8 +26,10 @@ function buildCorrectionPrompt(
     instructions.convert_slang_to_standard_english
       ? 'standard English (no slang)'
       : 'keep slang',
-    instructions.preserve_tone ? 'preserve tone' : 'editorial tone',
-    instructions.avoid_overpolishing ? 'minimal edits' : 'polish flow',
+    instructions.preserve_tone
+      ? 'preserve casual/original tone (still fix capitalization and grammar)'
+      : 'editorial tone',
+    instructions.avoid_overpolishing ? 'minimal rewording' : 'polish flow',
     instructions.emoji_handling === 'remove' ? 'remove emojis' : 'keep emojis',
   ];
 
