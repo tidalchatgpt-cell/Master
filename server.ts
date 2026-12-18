@@ -358,100 +358,107 @@ async function startServer() {
   });
 
   app.post('/api/correct', async (req, res) => {
-    const { text, instructions } = req.body ?? {};
+    try {
+      const { text, instructions } = req.body ?? {};
 
-    if (typeof text !== 'string' || !text.trim()) {
-      res.status(400).json({ error: 'Please provide non-empty text to correct.' });
-      return;
-    }
-
-    if (text.length > 50000) {
-      res
-        .status(400)
-        .json({ error: 'Input text exceeds the 50,000 character limit.' });
-      return;
-    }
-
-    const groqKey = getGroqApiKey();
-    const ai = getAiClient();
-    if (!groqKey && !ai) {
-      res.status(500).json({
-        error:
-          'API key is not configured. Please add GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets.',
-      });
-      return;
-    }
-
-    const sanitizedInstructions = sanitizeInstructions(instructions);
-    const { systemInstruction, contents } = buildCorrectionPrompt(
-      text,
-      sanitizedInstructions
-    );
-
-    let lastError: unknown = null;
-    let lastProvider: 'groq' | 'gemini' = 'gemini';
-
-    if (groqKey) {
-      for (const model of getReadyGroqModels()) {
-        try {
-          const correctedText = await runGroqJson(
-            groqKey,
-            model,
-            systemInstruction,
-            contents
-          );
-          res.json({ correctedText });
-          return;
-        } catch (err) {
-          lastError = err;
-          lastProvider = 'groq';
-          markGroqCooldown(model, getStatusCode(err));
-        }
+      if (typeof text !== 'string' || !text.trim()) {
+        res.status(400).json({ error: 'Please provide non-empty text to correct.' });
+        return;
       }
-    }
 
-    if (ai) {
-      const candidates = getCandidatePlan();
-      for (let round = 0; round < 3; round++) {
-        for (const candidate of candidates) {
+      if (text.length > 50000) {
+        res
+          .status(400)
+          .json({ error: 'Input text exceeds the 50,000 character limit.' });
+        return;
+      }
+
+      const groqKey = getGroqApiKey();
+      const ai = getAiClient();
+      if (!groqKey && !ai) {
+        res.status(500).json({
+          error:
+            'API key is not configured. Please add GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const sanitizedInstructions = sanitizeInstructions(instructions);
+      const { systemInstruction, contents } = buildCorrectionPrompt(
+        text,
+        sanitizedInstructions
+      );
+
+      let lastError: unknown = null;
+      let lastProvider: 'groq' | 'gemini' = 'gemini';
+
+      if (groqKey) {
+        for (const model of getReadyGroqModels()) {
           try {
-            const response = await ai.models.generateContent({
-              model: candidate.model,
-              contents,
-              config: {
-                systemInstruction,
-                ...(candidate.thinkingLevel
-                  ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
-                  : {}),
-              },
-            });
-
-            const correctedText = response.text?.trim();
-            if (!correctedText) {
-              throw new Error('Empty response returned from model.');
-            }
-
+            const correctedText = await runGroqJson(
+              groqKey,
+              model,
+              systemInstruction,
+              contents
+            );
             res.json({ correctedText });
             return;
           } catch (err) {
             lastError = err;
-            lastProvider = 'gemini';
-            markModelCooldown(candidate.model, err);
-            if (isAuthError(err)) {
-              const formatted = formatGeminiError(lastError);
-              res.status(formatted.status).json({ error: formatted.message });
-              return;
-            }
+            lastProvider = 'groq';
+            markGroqCooldown(model, getStatusCode(err));
           }
         }
-        const errStatus = getStatusCode(lastError);
-        if (errStatus !== 503 && errStatus !== 504) break;
-        await sleep(RETRY_DELAYS_MS[round] ?? 1000);
+      }
+
+      if (ai) {
+        const candidates = getCandidatePlan();
+        for (let round = 0; round < 3; round++) {
+          for (const candidate of candidates) {
+            try {
+              const response = await ai.models.generateContent({
+                model: candidate.model,
+                contents,
+                config: {
+                  systemInstruction,
+                  ...(candidate.thinkingLevel
+                    ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                    : {}),
+                },
+              });
+
+              const correctedText = response.text?.trim();
+              if (!correctedText) {
+                throw new Error('Empty response returned from model.');
+              }
+
+              res.json({ correctedText });
+              return;
+            } catch (err) {
+              lastError = err;
+              lastProvider = 'gemini';
+              markModelCooldown(candidate.model, err);
+              if (isAuthError(err)) {
+                const formatted = formatGeminiError(lastError);
+                res.status(formatted.status).json({ error: formatted.message });
+                return;
+              }
+            }
+          }
+          const errStatus = getStatusCode(lastError);
+          if (errStatus !== 503 && errStatus !== 504) break;
+          await sleep(RETRY_DELAYS_MS[round] ?? 1000);
+        }
+      }
+
+      const formatted = formatProviderError(lastError, lastProvider);
+      res.status(formatted.status).json({ error: formatted.message });
+    } catch (err) {
+      console.error('[Correct Error]', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unexpected server error. Please try again.' });
       }
     }
-
-    const formatted = formatProviderError(lastError, lastProvider);
-    res.status(formatted.status).json({ error: formatted.message });
   });
 
   app.post('/api/correct-stream', async (req, res) => {
@@ -486,17 +493,44 @@ async function startServer() {
     );
 
     let clientClosed = false;
+    res.on('error', () => {
+      clientClosed = true;
+    });
     res.on('close', () => {
       if (!res.writableEnded) {
         clientClosed = true;
       }
     });
 
+    const safeWrite = (payload: string): boolean => {
+      if (clientClosed || res.writableEnded || res.destroyed) {
+        return false;
+      }
+      try {
+        res.write(payload);
+        return true;
+      } catch {
+        clientClosed = true;
+        return false;
+      }
+    };
+
+    const safeEnd = () => {
+      if (res.writableEnded || res.destroyed) {
+        return;
+      }
+      try {
+        res.end();
+      } catch {
+        // ignore closed socket errors
+      }
+    };
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
-    res.write(': connected\n\n');
+    safeWrite(': connected\n\n');
 
     type TextStreamIterator = {
       next: () => Promise<IteratorResult<{ text?: string }>>;
@@ -573,7 +607,7 @@ async function startServer() {
         while (true) {
           if (clientClosed) {
             await reader.cancel().catch(() => {});
-            res.end();
+            safeEnd();
             return true;
           }
 
@@ -599,7 +633,7 @@ async function startServer() {
                 hasStreamed = true;
                 refreshTimeout(CHUNK_TIMEOUT_MS);
                 accumulated += piece;
-                res.write(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
+                safeWrite(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
               }
             } catch {
               // ignore partial SSE JSON lines
@@ -612,10 +646,10 @@ async function startServer() {
           throw new Error('Empty response returned from Groq.');
         }
 
-        res.write(
+        safeWrite(
           `data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`
         );
-        res.end();
+        safeEnd();
         return true;
       } catch (err) {
         if (hasStreamed) {
@@ -659,7 +693,7 @@ async function startServer() {
         while (true) {
           if (clientClosed) {
             detachAndCloseIterator(iterator);
-            res.end();
+            safeEnd();
             return true;
           }
           const nextPromise = iterator.next();
@@ -681,7 +715,7 @@ async function startServer() {
             consecutiveTimeouts = 0;
             hasStreamed = true;
             accumulated += piece;
-            res.write(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
+            safeWrite(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
           }
         }
 
@@ -690,10 +724,10 @@ async function startServer() {
           throw new Error('Empty response returned from model.');
         }
 
-        res.write(
+        safeWrite(
           `data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`
         );
-        res.end();
+        safeEnd();
         return true;
       } catch (err) {
         detachAndCloseIterator(iterator);
@@ -712,156 +746,163 @@ async function startServer() {
     let primaryError: unknown = null;
     let lastProvider: 'groq' | 'gemini' = 'gemini';
 
-    // 1) Try Groq first when GROQ_API_KEY is configured for sub-second responses
-    if (groqKey) {
-      for (const groqModel of getReadyGroqModels()) {
-        if (clientClosed) {
-          res.end();
-          return;
-        }
-        try {
-          const finished = await runGroqStreamingAttempt(groqModel);
-          if (finished) return;
-        } catch (err) {
-          lastError = err;
-          lastProvider = 'groq';
-          if ((err as { __partialStreamed?: boolean })?.__partialStreamed) {
-            const formatted = formatProviderError(err, 'groq');
-            res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
-            res.end();
-            return;
-          }
-          markGroqCooldown(groqModel, getStatusCode(err));
-        }
-      }
-    }
-
-    // 2) Fallback (or primary if no GROQ_API_KEY): Gemini with retries
-    if (ai) {
-      const plan = getCandidatePlan();
-
-      for (let round = 0; round <= RETRY_DELAYS_MS.length; round++) {
-        if (clientClosed) {
-          res.end();
-          return;
-        }
-
-        if (round > 0) {
-          if (!hasTimeBudget()) break;
-          const delay =
-            RETRY_DELAYS_MS[round - 1] + Math.floor(Math.random() * 200);
-          res.write(': keepalive\n\n');
-          await sleep(delay);
+    try {
+      // 1) Try Groq first when GROQ_API_KEY is configured for sub-second responses
+      if (groqKey) {
+        for (const groqModel of getReadyGroqModels()) {
           if (clientClosed) {
-            res.end();
+            safeEnd();
             return;
           }
-        }
-
-        const roundCandidates =
-          round === 0
-            ? plan
-            : getCandidatePlan().slice(0, round === RETRY_DELAYS_MS.length ? 1 : 2);
-
-        for (const candidate of roundCandidates) {
-          if (clientClosed) {
-            res.end();
-            return;
-          }
-          if (round > 0 && !hasTimeBudget()) break;
           try {
-            const finished = await runStreamingAttempt(candidate);
+            const finished = await runGroqStreamingAttempt(groqModel);
             if (finished) return;
           } catch (err) {
             lastError = err;
-            lastProvider = 'gemini';
-            if (!primaryError) primaryError = err;
-
+            lastProvider = 'groq';
             if ((err as { __partialStreamed?: boolean })?.__partialStreamed) {
-              const formatted = formatGeminiError(err);
-              res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
-              res.end();
+              const formatted = formatProviderError(err, 'groq');
+              safeWrite(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+              safeEnd();
               return;
             }
+            markGroqCooldown(groqModel, getStatusCode(err));
+          }
+        }
+      }
 
-            if (isAuthError(err)) {
-              const formatted = formatGeminiError(err);
-              res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
-              res.end();
+      // 2) Fallback (or primary if no GROQ_API_KEY): Gemini with retries
+      if (ai) {
+        const plan = getCandidatePlan();
+
+        for (let round = 0; round <= RETRY_DELAYS_MS.length; round++) {
+          if (clientClosed) {
+            safeEnd();
+            return;
+          }
+
+          if (round > 0) {
+            if (!hasTimeBudget()) break;
+            const delay =
+              RETRY_DELAYS_MS[round - 1] + Math.floor(Math.random() * 200);
+            safeWrite(': keepalive\n\n');
+            await sleep(delay);
+            if (clientClosed) {
+              safeEnd();
               return;
             }
+          }
 
-            markModelCooldown(candidate.model, err);
+          const roundCandidates =
+            round === 0
+              ? plan
+              : getCandidatePlan().slice(0, round === RETRY_DELAYS_MS.length ? 1 : 2);
+
+          for (const candidate of roundCandidates) {
+            if (clientClosed) {
+              safeEnd();
+              return;
+            }
+            if (round > 0 && !hasTimeBudget()) break;
+            try {
+              const finished = await runStreamingAttempt(candidate);
+              if (finished) return;
+            } catch (err) {
+              lastError = err;
+              lastProvider = 'gemini';
+              if (!primaryError) primaryError = err;
+
+              if ((err as { __partialStreamed?: boolean })?.__partialStreamed) {
+                const formatted = formatGeminiError(err);
+                safeWrite(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+                safeEnd();
+                return;
+              }
+
+              if (isAuthError(err)) {
+                const formatted = formatGeminiError(err);
+                safeWrite(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+                safeEnd();
+                return;
+              }
+
+              markModelCooldown(candidate.model, err);
+            }
+          }
+
+          const allDailyExhausted = MODEL_CHAIN.every(
+            (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
+          );
+          if (allDailyExhausted || !hasTimeBudget()) {
+            break;
+          }
+
+          const status = getStatusCode(primaryError ?? lastError);
+          if (status !== 503 && status !== 504 && status !== 429) {
+            break;
           }
         }
 
+        // Final fallback: single non-streaming call on primary fast Gemini model
         const allDailyExhausted = MODEL_CHAIN.every(
           (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
         );
-        if (allDailyExhausted || !hasTimeBudget()) {
-          break;
-        }
-
-        const status = getStatusCode(primaryError ?? lastError);
-        if (status !== 503 && status !== 504 && status !== 429) {
-          break;
-        }
-      }
-
-      // Final fallback: single non-streaming call on primary fast Gemini model
-      const allDailyExhausted = MODEL_CHAIN.every(
-        (c) => (dailyQuotaCooldowns.get(c.model) ?? 0) > Date.now()
-      );
-      if (!clientClosed && !isAuthError(lastError) && !allDailyExhausted && hasTimeBudget()) {
-        try {
-          res.write(': keepalive\n\n');
-          const fallbackCandidate = getCandidatePlan()[0] ?? MODEL_CHAIN[0];
-          const response = await raceWithTimeout(
-            ai.models.generateContent({
-              model: fallbackCandidate.model,
-              contents,
-              config: {
-                systemInstruction,
-                ...(fallbackCandidate.thinkingLevel
-                  ? {
-                      thinkingConfig: {
-                        thinkingLevel: fallbackCandidate.thinkingLevel,
-                      },
-                    }
-                  : {}),
-              },
-            }),
-            fallbackCandidate.firstTokenTimeoutMs + 2000,
-            `${fallbackCandidate.model} non-stream fallback`
-          );
-          const finalText = response.text?.trim();
-          if (finalText) {
-            res.write(
-              `data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`
+        if (!clientClosed && !isAuthError(lastError) && !allDailyExhausted && hasTimeBudget()) {
+          try {
+            safeWrite(': keepalive\n\n');
+            const fallbackCandidate = getCandidatePlan()[0] ?? MODEL_CHAIN[0];
+            const response = await raceWithTimeout(
+              ai.models.generateContent({
+                model: fallbackCandidate.model,
+                contents,
+                config: {
+                  systemInstruction,
+                  ...(fallbackCandidate.thinkingLevel
+                    ? {
+                        thinkingConfig: {
+                          thinkingLevel: fallbackCandidate.thinkingLevel,
+                        },
+                      }
+                    : {}),
+                },
+              }),
+              fallbackCandidate.firstTokenTimeoutMs + 2000,
+              `${fallbackCandidate.model} non-stream fallback`
             );
-            res.end();
-            return;
+            const finalText = response.text?.trim();
+            if (finalText) {
+              safeWrite(
+                `data: ${JSON.stringify({ done: true, correctedText: finalText })}\n\n`
+              );
+              safeEnd();
+              return;
+            }
+          } catch (fallbackErr) {
+            lastError = fallbackErr;
+            lastProvider = 'gemini';
+            markModelCooldown((getCandidatePlan()[0] ?? MODEL_CHAIN[0]).model, fallbackErr);
           }
-        } catch (fallbackErr) {
-          lastError = fallbackErr;
-          lastProvider = 'gemini';
-          markModelCooldown((getCandidatePlan()[0] ?? MODEL_CHAIN[0]).model, fallbackErr);
         }
       }
-    }
 
-    if (clientClosed) {
-      res.end();
-      return;
-    }
+      if (clientClosed) {
+        safeEnd();
+        return;
+      }
 
-    const reportErr =
-      getStatusCode(primaryError) === 503 && getStatusCode(lastError) === 429
-        ? primaryError
-        : lastError;
-    const formatted = formatProviderError(reportErr, lastProvider);
-    res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
-    res.end();
+      const reportErr =
+        getStatusCode(primaryError) === 503 && getStatusCode(lastError) === 429
+          ? primaryError
+          : lastError;
+      const formatted = formatProviderError(reportErr, lastProvider);
+      safeWrite(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+      safeEnd();
+    } catch (unexpectedErr) {
+      console.error('[Stream Error]', unexpectedErr);
+      const formatted = formatProviderError(unexpectedErr, lastProvider);
+      safeWrite(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+      safeEnd();
+    }
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -884,9 +925,41 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  // Catch malformed JSON / unexpected Express middleware errors without crashing
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      console.error('[Express Error]', err);
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      res.status(400).json({ error: 'Invalid request payload.' });
+    }
+  );
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
+  });
+
+  // Match/exceed Render load balancer idle timeout to prevent intermittent 502s
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+
+  process.on('SIGTERM', () => {
+    server.close(() => process.exit(0));
   });
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('[Unhandled Rejection]', reason);
+});
+
+startServer().catch((err) => {
+  console.error('[Startup Error]', err);
+  process.exit(1);
+});
