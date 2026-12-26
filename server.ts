@@ -17,28 +17,50 @@ function buildCorrectionPrompt(
   instructions: CorrectionInstructions
 ): { systemInstruction: string; contents: string } {
   const userUsesDash = text.includes('—') || text.includes('--');
-  const flags = [
-    'always fix spelling, grammar, punctuation, and capitalization (sentence starts, "I", and proper nouns/days/months)',
-    instructions.use_contractions ? 'use contractions' : 'no contractions',
+
+  const coreDuties = [
+    'Decode and fix EVERY typo, doubled/missing/swapped letter, or misspelled word using context (e.g., "liettterly" -> "literally", "knwo" -> "know", "andyway" -> "anyway", "teh" -> "the"). NEVER echo back a misspelled or garbled word.',
+    'Fix misused or wrong real words in context (e.g., "your/you\'re", "its/it\'s", "too/to", "there/their/they\'re", or mistyped words that happen to be another word).',
+    'Fix awkward, literal, or non-idiomatic English phrasing and word choice so every sentence reads naturally in real English (e.g., "How much percentage are we cooked?" -> "What percentage are we cooked?" or "How cooked are we?", "more better" -> "better", "I didn\'t went" -> "I didn\'t go").',
+    'Always fix grammar, verb tense, subject-verb agreement, articles, prepositions, punctuation, and capitalization (sentence starts, "I", proper nouns, days, months).',
+  ];
+
+  const styleRules = [
+    instructions.use_contractions
+      ? 'Use natural contractions where they fit.'
+      : 'Avoid contractions; write out full forms (e.g., "do not", "it is").',
     instructions.expand_abbreviations
-      ? 'expand abbreviations'
-      : 'keep abbreviations',
-    instructions.keep_text_concise ? 'concise' : 'keep length',
+      ? 'Expand informal abbreviations (e.g., "btw" -> "by the way", "pls" -> "please", "ur" -> "your", "u" -> "you").'
+      : 'Keep intentional shorthand abbreviations (e.g., "btw", "tbh", "pls") as long as they are correctly understood, not typos.',
+    instructions.keep_text_concise
+      ? 'Keep phrasing tight and concise without dropping meaning.'
+      : 'Keep the original level of detail and sentence length.',
     instructions.convert_slang_to_standard_english
-      ? 'standard English (no slang)'
-      : 'keep slang',
+      ? 'Convert slang and informal idioms into standard English.'
+      : 'Keep intentional slang/idioms (e.g., "cooked", "lowkey", "vibe") intact; do NOT confuse typos or broken English with slang.',
     instructions.preserve_tone
-      ? 'preserve casual/original tone (still fix capitalization and grammar)'
-      : 'editorial tone',
-    instructions.avoid_overpolishing ? 'minimal rewording' : 'polish flow',
-    instructions.emoji_handling === 'remove' ? 'remove emojis' : 'keep emojis',
+      ? 'Preserve the writer\'s original tone and voice while still fixing every typo, grammar mistake, and awkward phrase.'
+      : 'Use a clean, professional editorial tone.',
+    instructions.avoid_overpolishing
+      ? 'Do not rewrite sentences that are already natural and grammatically correct; DO rewrite phrases that are wrong, awkward, or ungrammatical.'
+      : 'Polish sentence flow and clarity across the draft for publication quality.',
+    instructions.emoji_handling === 'remove'
+      ? 'Remove all emojis.'
+      : 'Keep existing emojis in place.',
     userUsesDash
-      ? 'keep em-dashes (—) where used or clearly needed; do not add extra ones'
-      : 'do NOT insert em-dashes (—) unless strictly necessary; prefer commas, periods, or parentheses',
+      ? 'Keep em-dashes (—) where the writer used them or where clearly needed; do not add extra ones.'
+      : 'Do NOT insert em-dashes (—) unless strictly necessary; prefer commas, periods, or parentheses.',
   ];
 
   return {
-    systemInstruction: `Text corrector. Correct the Draft and output ONLY the corrected text (no "Draft:" prefix, quotes, or notes), preserving paragraphs. Rules: ${flags.join('; ')}.`,
+    systemInstruction: [
+      'You are an expert English editor and proofreader. Your job is to carefully read the entire Draft, understand what the writer meant, and return accurate, natural English.',
+      'Core requirements (ALWAYS apply):',
+      ...coreDuties.map((d) => `- ${d}`),
+      'Style rules:',
+      ...styleRules.map((r) => `- ${r}`),
+      'Output format: Return ONLY the corrected text. Do NOT include "Draft:", quotes, explanations, change notes, or markdown code fences. Preserve paragraph breaks.',
+    ].join('\n'),
     contents: `Draft:\n${text}`,
   };
 }
@@ -305,7 +327,7 @@ async function runGroqJson(
   contents: string
 ): Promise<string> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), 12000);
   try {
     const response = await fetch(GROQ_ENDPOINT, {
       method: 'POST',
@@ -321,7 +343,8 @@ async function runGroqJson(
           { role: 'user', content: contents },
         ],
         stream: false,
-        reasoning_effort: 'low',
+        temperature: 0.2,
+        reasoning_effort: model === 'openai/gpt-oss-120b' ? 'medium' : 'low',
         include_reasoning: false,
       }),
     });
@@ -554,9 +577,10 @@ async function startServer() {
       if (!groqKey) return false;
       const controller = new AbortController();
       let hasStreamed = false;
+      const firstTokenMs = model === 'openai/gpt-oss-120b' ? 6000 : 4000;
       let timeoutId: ReturnType<typeof setTimeout> | null = setTimeout(
         () => controller.abort(),
-        3500
+        firstTokenMs
       );
 
       const refreshTimeout = (ms: number) => {
@@ -582,7 +606,8 @@ async function startServer() {
               { role: 'user', content: contents },
             ],
             stream: true,
-            reasoning_effort: 'low',
+            temperature: 0.2,
+            reasoning_effort: model === 'openai/gpt-oss-120b' ? 'medium' : 'low',
             include_reasoning: false,
           }),
         });
